@@ -1,14 +1,15 @@
 name: bug_handler
 description: "Composable Flutter error-reporting toolkit with rich context providers, privacy sanitizers, and pluggable reporters."
-version: 1.0.0-dev.6
+version: 1.0.0-dev.7
 homepage: https://github.com/omar-hanafy/bug_handler
 repository: https://github.com/omar-hanafy/bug_handler
 issue_tracker: https://github.com/omar-hanafy/bug_handler/issues
 documentation: https://github.com/omar-hanafy/bug_handler#readme
 
 environment:
+  # Keep the source language on the 1.0 prerelease baseline.
   sdk: ^3.6.0
-  flutter: ">=3.27.1"
+  flutter: ">=3.38.1"
 
 topics:
   - utilities
@@ -26,21 +27,29 @@ platforms:
   windows:
 
 dependencies:
-  async: ^2.13.1
   battery_plus: ^7.0.0
+  battery_plus_platform_interface: ^2.0.1
   connectivity_plus: ^7.1.1
-  dart_helper_utils: '>=6.0.0 <7.0.0'
+  connectivity_plus_platform_interface: ^2.1.0
+  dart_helper_utils: '>=6.0.0 <8.0.0'
   device_info_plus: ^13.1.0
-  equatable: ^2.0.8
+  device_info_plus_platform_interface: ^8.1.0
+  equatable: '>=2.0.8 <4.0.0'
   flutter:
     sdk: flutter
   meta: ^1.17.0
   network_info_plus: ^8.1.0
   package_info_plus: ^10.1.0
+  package_info_plus_platform_interface: ^4.1.0
   path_provider: ^2.1.5
+  # Older transitive releases used Platform.packageRoot, removed in Dart 3.
+  platform: ^3.1.0
   share_plus: ^13.1.0
+  web: ^1.1.1
 
 dev_dependencies:
   flutter_lints: ^6.0.0
   flutter_test:
     sdk: flutter
+  path_provider_platform_interface: ^2.1.2
+  share_plus_platform_interface: ^7.1.0

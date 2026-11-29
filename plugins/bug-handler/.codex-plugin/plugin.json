@@ -1,6 +1,6 @@
 {
   "name": "bug-handler",
-  "version": "1.0.0-dev.6",
+  "version": "1.0.0-dev.7",
   "description": "Package-specific skills for the bug_handler Flutter error-reporting toolkit: setup, guard-driven error handling, custom reporters/providers, privacy tuning, delivery diagnosis, legacy-API migration, and error-handling audits.",
   "author": {
     "name": "Omar Hanafy",

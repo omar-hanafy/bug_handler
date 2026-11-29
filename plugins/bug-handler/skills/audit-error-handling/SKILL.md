@@ -44,8 +44,9 @@ bases) so findings respect local idiom instead of demanding raw package calls.
 5. Missing/unstable `source:` labels. guard/guardSync calls without `source:`,
    or labels that are not stable dotted `ClassName.method` strings.
    Find: `grep -rn -A2 "guard(\|guardSync(" lib/ | grep -v "source:"` (inspect
-   matches; multiline calls need manual read). Severity: medium (breaks
-   grouping/dedupe quality).
+   matches; multiline calls need manual read). Check whether the missing label
+   affects the app’s triage or downstream grouping. Local dedupe uses the
+   first fingerprint, normally the exception type.
 6. `isReportable` misuse. Code that sets `isReportable: false` expecting
    suppression, or reporters that never check it. The pipeline does NOT enforce
    the flag (`../../references/policy-and-delivery.md`). Severity: medium;
@@ -58,19 +59,20 @@ bases) so findings respect local idiom instead of demanding raw package calls.
    done bare where the app convention uses `parser(() => ..., data: raw)`.
    Severity: low-medium (errors arrive as FormatException/TypeError instead of
    typed ParsingException with payload).
-9. Double bootstrap wiring. Both `runAppWithReporting` AND manual
-   FlutterError/PlatformDispatcher/zone handlers -> double reporting.
+9. Trace which handler captures each source. A preinitialized binding can use
+   the caller's zone alongside the helper's framework and dispatcher handlers.
+   Flag two handlers that both forward the same error to the same destination.
    Find: `grep -rn "runAppWithReporting\|FlutterError.onError\|PlatformDispatcher" lib/`.
-   Severity: high if both present.
-10. Reporter contract violations in custom reporters: reading `event.context`
-    instead of `event.toMap()` (sanitizer bypass - privacy issue, high),
-    returning false for intentional skips (outbox growth, medium), throwing
-    (low - swallowed but loses outbox semantics).
+   Severity is high if one error produces two deliveries.
+10. Inspect every value a custom reporter or share builder outputs, including
+    subjects, messages and file names. A value drawn from the original typed
+    event can bypass sanitization. Check that deliberate skips acknowledge
+    the event and delivery failures can be retried.
 11. ShareReporter in the automatic pipeline (share sheet popping on background
     errors + marks delivery successful). Severity: medium.
-12. Test integrity: tests asserting on outbox writes in plain flutter test
-    (no path_provider - cannot work), or tests weakened to tolerate swallowed
-    errors. Severity: medium.
+12. Check that native queue tests provide a documents directory and web tests
+    keep the same origin across reloads. A successful capture alone gives no
+    evidence of persistence or acknowledgement.
 
 ## Report format
 

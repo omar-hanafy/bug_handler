@@ -2,9 +2,10 @@ import 'dart:math';
 
 import 'package:bug_handler/core/event.dart';
 import 'package:bug_handler/reporters/reporter.dart';
+import 'package:bug_handler/src/reporters/report_payload.dart';
 import 'package:flutter/foundation.dart';
 
-/// A development reporter that logs event details to the console/debug output.
+/// A development reporter that logs the fields retained by [ReportEvent.toMap].
 ///
 /// Designed for non-production environments. Returns `true` on send for easy pipelines.
 class ConsoleReporter extends Reporter {
@@ -32,26 +33,32 @@ class ConsoleReporter extends Reporter {
   Future<bool> send(ReportEvent event) async {
     if (!enabled) return false;
 
-    final ex = event.exception;
-    final ctxKeys = event.context.keys.take(maxContextKeysPreview).join(', ');
-    final msgUser = _truncate(ex.userMessage, maxMessageLength);
-    final msgDev = _truncate(ex.devMessage, maxMessageLength);
+    final payload = event.toMap();
+    final exception = payload.fields('exception');
+    final context = payload.fields('context');
+    final ctxKeys = context.keys.take(maxContextKeysPreview).join(', ');
+    final severity = exception.text('severity');
 
     debugPrint('────────────────────────────────────────────────────────');
-    debugPrint(
-        '[BugReport][Console] id=${event.id} ts=${event.timestamp.toIso8601String()}');
-    debugPrint('• type=${ex.runtimeType}  severity=${ex.severity}');
-    debugPrint('• userMessage: $msgUser');
-    debugPrint('• devMessage : $msgDev');
+    debugPrint('[BugReport][Console] id=${payload.text('id') ?? '-'} '
+        'ts=${payload.text('timestamp') ?? '-'}');
+    debugPrint('• type=${exception.text('type') ?? '-'}  '
+        'severity=${severity == null ? '-' : 'Severity.$severity'}');
+    if (exception.text('userMessage') case final String message) {
+      debugPrint('• userMessage: ${_truncate(message, maxMessageLength)}');
+    }
+    if (exception.text('devMessage') case final String message) {
+      debugPrint('• devMessage : ${_truncate(message, maxMessageLength)}');
+    }
     if (ctxKeys.isNotEmpty) {
       debugPrint(
-          '• context    : {$ctxKeys${event.context.length > maxContextKeysPreview ? ', …' : ''}} '
-          '(total: ${event.context.length})');
+          '• context    : {$ctxKeys${context.length > maxContextKeysPreview ? ', …' : ''}} '
+          '(total: ${context.length})');
     } else {
       debugPrint('• context    : {}');
     }
-    if (ex.stack != null) {
-      final top = _firstLines(ex.stack.toString(), 6);
+    if (exception.text('stack') case final String stack) {
+      final top = _firstLines(stack, 6);
       debugPrint('• stack:\n$top');
     }
     if (prettyJson) {

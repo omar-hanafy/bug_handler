@@ -25,8 +25,8 @@ before editing). Worked before/after example:
    symbols, STOP and say so - nothing to migrate.
 2. Clean git state (or a dedicated branch). The migration touches bootstrap;
    do not mix with other work.
-3. SDK compatibility check: current line needs Dart >= 3.6 / Flutter >= 3.27
-   (legacy 0.0.1-dev.4 already required newer, so this is normally satisfied).
+3. Check the app’s Flutter SDK. Version 1.0.0-dev.7 requires Flutter 3.38.1
+   or later, which includes Dart 3.10 or later.
 4. Inventory the blast radius BEFORE editing - run and record counts:
 
 ```bash
@@ -36,7 +36,7 @@ grep -rn "package:bug_handler/" lib/ --include='*.dart' | grep -vE "bug_handler/
 
 ## Ordered migration steps
 
-1. `pubspec.yaml`: `bug_handler: ^1.0.0-dev.6` (or current latest). If the app
+1. Set `bug_handler: ^1.0.0-dev.7` in `pubspec.yaml`. If the app
    used Sentry through the legacy package (`sentryDsn` set, Sentry types without
    a direct dep), add `sentry_flutter` explicitly now - legacy re-exported it;
    current does not. `flutter pub get`.

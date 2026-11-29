@@ -1,0 +1,35 @@
+name: Publish to pub.dev
+
+on:
+  push:
+    tags: ['bug_handler-v*']
+
+permissions: {}
+
+jobs:
+  verify-tag:
+    if: github.event.created && !github.event.deleted
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Match the release tag to the package
+        shell: ruby {0}
+        run: |
+          require "yaml"
+          manifest = YAML.safe_load(File.read("pubspec.yaml"))
+          abort "Expected the bug_handler package" unless manifest.fetch("name") == "bug_handler"
+          expected_tag = "bug_handler-v#{manifest.fetch('version')}"
+          abort "Expected release tag #{expected_tag}" unless ENV.fetch("GITHUB_REF_NAME") == expected_tag
+
+  publish:
+    needs: verify-tag
+    permissions:
+      id-token: write
+    uses: dart-lang/setup-dart/.github/workflows/publish.yml@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1
+    with:
+      working-directory: .
+      use-flutter: true

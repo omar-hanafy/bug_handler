@@ -1,5 +1,6 @@
 import 'package:bug_handler/core/config.dart' show Severity;
 import 'package:bug_handler/exceptions/base_exception.dart';
+import 'package:bug_handler/src/error_description.dart';
 import 'package:flutter/foundation.dart';
 
 /// Exception type that wraps a [FlutterErrorDetails] produced by the
@@ -51,7 +52,7 @@ ${stack != null ? '  Stack      : $stack' : ''}
 
   static String _describeException(FlutterErrorDetails d) {
     final type = d.exception.runtimeType.toString();
-    final msg = d.exception.toString();
+    final msg = describeError(d.exception);
     // Keep short & actionable; Sentry/Crashlytics receive full stack anyway.
     return '$type: $msg';
   }
@@ -60,14 +61,14 @@ ${stack != null ? '  Stack      : $stack' : ''}
     return <String, dynamic>{
       'flutter': {
         'library': d.library,
-        'silent': d.silent == true,
+        'silent': d.silent,
         'summary': _safeSummary(d),
         'context': _contextToMap(d.context),
         'information': _collectInformation(d),
       },
       'exception': {
         'type': d.exception.runtimeType.toString(),
-        'toString': d.exception.toString(),
+        'toString': describeError(d.exception),
       },
       if (d.stack != null) 'stackTraceString': d.stack.toString(),
     };

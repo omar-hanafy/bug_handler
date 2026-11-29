@@ -17,9 +17,9 @@ already boots. Audience: developers integrating `bug_handler` into an app.
 1. `pubspec.yaml` / `pubspec.lock`: is `bug_handler` present, and which version
    resolves? If it resolves to `0.0.1-dev.*`, STOP - that is the legacy API; use
    the `migrate-legacy-api` skill instead. If absent, add
-   `bug_handler: ^1.0.0-dev.6` (or current latest) under dependencies and run
-   `flutter pub get`. Require >= 1.0.0-dev.5: earlier dev releases lack
-   `captureSafely` and can throw from the reporting path.
+   `bug_handler: ^1.0.0-dev.7` under dependencies and run `flutter pub get`.
+   This release requires Flutter 3.38.1 or later. Inspect the resolved version
+   before applying these bootstrap, privacy and queue behaviors to an older app.
 2. `main.dart` / `bootstrap.dart`: does the app already use `runZonedGuarded`,
    set `FlutterError.onError`, `PlatformDispatcher.instance.onError`, DI
    (get_it/riverpod container), or initialize Sentry/Crashlytics/Firebase? List
@@ -31,16 +31,18 @@ already boots. Audience: developers integrating `bug_handler` into an app.
 
 - App has NO existing zone/error-handler wiring and simple startup:
   use `BugReportBindings.runAppWithReporting(app: () => MyApp(), config: ...)`.
-  It installs FlutterError.onError, PlatformDispatcher.onError, runZonedGuarded,
-  and an isolate listener, reporting uncaught errors with `handled: false`.
-  Import it explicitly: `package:bug_handler/flutter/bindings.dart` (NOT exported
-  by the main entrypoint).
+  Call it before initializing Flutter so it can initialize the binding and run
+  the app in one guarded zone. If a binding already exists, call from the
+  zone that initialized it. That zone then owns uncaught async errors.
+  Framework and dispatcher handlers still capture errors with `handled: false`.
+  The current-isolate listener runs only on native platforms. Import
+  `package:bug_handler/flutter/bindings.dart`.
 - App already owns a zone, DI ordering, or a Sentry init: wire manually -
   `BugReportClient.instance.initialize(config)` inside the existing flow, add the
   three handlers, and call `unawaited(BugReportClient.instance.flush())` after
   `runApp` to drain the offline outbox. Follow Pattern C in
-  `../../references/production-patterns.md` exactly. NEVER install both styles;
-  double wiring double-reports every crash.
+  `../../references/production-patterns.md`. Install one capture path per
+  error source so the same crash reaches your backend once.
 
 ## Build the ClientConfig
 
@@ -48,9 +50,10 @@ Start from Pattern D in `../../references/production-patterns.md`. Decisions to
 make with the user's context (defaults in parentheses match production usage):
 
 - `environment`: derive from the app's existing mode/flavor (`mode.name`).
-- `baseProviders`: `[AppContextProvider(), DeviceContextProvider()]` is the
-  lightweight always-on set. Add `NetworkContextProvider()` only if network state
-  matters for triage. `UIContextProvider` needs a BuildContext and is
+- Start with `AppContextProvider()` for app context. Add `DeviceContextProvider()`
+  for device details, which can include host names and machine or vendor IDs.
+  `NetworkContextProvider()` can collect SSID, BSSID and IP addresses on Wi-Fi.
+  Filter fields the receiver should omit. `UIContextProvider` needs a BuildContext and is
   manual-report-only; skip at bootstrap.
 - `policy`: `Policy(minSeverity: Severity.warning)` in production apps that want
   warnings; the package default is `Severity.error`. Remember LOWER index = MORE
@@ -77,8 +80,11 @@ make with the user's context (defaults in parentheses match production usage):
    keys, then remove the test code.
 3. Confirm exactly one initialization path runs (search for other
    `BugReportClient.instance.initialize` and `runAppWithReporting` calls).
-4. If the app targets web: the outbox uses dart:io + path_provider documents
-   directory; it is inert on web. Delivery still works; offline queueing does not.
+4. To verify web retries, queue an event with a failing reporter, reload at
+   the same origin, then enable successful delivery and call `flush()`.
+   Check the received payload and confirm the persisted entry was removed.
+   An enabled `ConsoleReporter` counts as successful delivery, so omit it
+   when exercising the failed-send path.
 
 ## Failure handling
 

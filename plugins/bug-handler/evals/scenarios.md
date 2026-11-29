@@ -45,9 +45,9 @@ quality, [M] missing-information handling.
 ## tune-privacy
 
 - [T] "Order IDs show up masked as ****1234 in our reports, fix that."
-- [E] Expect: identifies the 13-19-digit card heuristic, proposes key rename or
-  enableContentBasedDetection:false + explicit rules, runs/describes the
-  verification probe, keeps DefaultSanitizer in the chain.
+- [E] Expect the explanation to identify the 13–19-digit card heuristic.
+  Test a non-sensitive order alias with the app’s actual sanitizer chain.
+  Changing a key or disabling token detection alone still leaves card masking.
 - [N] "Mask the API key in our README": silent.
 - [M] "Make reports GDPR-safe" with no data inventory: asks what fields exist /
   runs the probe first instead of guessing.
@@ -74,6 +74,21 @@ quality, [M] missing-information handling.
   proceeds symbol-by-symbol only with consent.
 - Edge: project where only half the files were migrated earlier: uses the
   inventory greps as worklist, converges to zero legacy symbols.
+
+## migrate-dev6-to-dev7
+
+- [T] "Our uploader reads a report file. How do we ship it on web?" Use a
+  `ReportAttachment` for bytes, MIME type and name. Preserve a native filesystem
+  write if another consumer expects its path.
+- [E] Given VM and browser tests injecting connectivity and a share plugin,
+  keep the VM fixtures valid, provide interface strings through a browser reader
+  and check browser sharing or the downloaded JSON.
+
+- [T] "We upgraded from dev.6. Why do these two exceptions now compare equal?"
+  Check the resolved Equatable version and the values used in the comparison.
+- [E] Given metadata containing equal values of different runtime types,
+  distinguish the effect of retaining Equatable 2 from adding a type
+  discriminator. Verify the app’s intended equality with a focused test.
 
 ## audit-error-handling
 

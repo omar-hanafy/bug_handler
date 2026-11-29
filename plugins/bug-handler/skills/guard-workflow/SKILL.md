@@ -53,7 +53,8 @@ never throws.
    users). Resolve l10n at construction or render time explicitly.
 
 `source:` convention: stable dotted `ClassName.method` (e.g.
-`'AuthController.login'`). It feeds fingerprints, grouping, and dedupe.
+`'AuthController.login'`). A source retained in exception metadata can help
+group errors downstream. The client’s default dedupe uses the exception type.
 
 ## Recipes per state management
 
@@ -74,6 +75,9 @@ res.match(
 `res.unwrapOr(fallback)` / `map` / `andThen` for chaining;
 `ErrorBoundary.of(context).guardAsyncCallback` when a widget-local fallback UI is
 wanted (import `package:bug_handler/flutter/error_boundary.dart`).
+Boundary guards capture automatically and forward normalized errors.
+`guardStream` preserves the order of errors, data and completion. The fallback
+**Report** action requests a manual capture under the configured policy.
 
 ## Custom domain exceptions
 

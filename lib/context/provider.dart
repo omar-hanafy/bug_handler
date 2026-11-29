@@ -39,67 +39,51 @@ class _Cell<T> {
   T value;
 }
 
-/// A caching mixin that ensures:
-/// - Throttled collection (via [cacheDuration])
-/// - In‑flight deduplication (concurrent callers share one collection Future)
-/// - Resilience (errors return `{}` and do not break the pipeline)
-///
-/// The internal state is stored inside final wrapper cells to comply with
-/// `@immutable` (fields themselves are final; only the inner values change).
+class _ContextCache {
+  Map<String, dynamic>? data;
+  DateTime? collectedAt;
+  Future<Map<String, dynamic>>? inFlight;
+}
+
+/// Shares in-flight context collection and caches successful values for
+/// [cacheDuration]. Collection failures return an empty map.
 mixin CachedContextProvider on ContextProvider {
-  // Final cells to satisfy immutability lints.
-  final _Cell<Map<String, dynamic>?> _cacheCell =
-      _Cell<Map<String, dynamic>?>(null);
-  final _Cell<DateTime?> _timestampCell = _Cell<DateTime?>(null);
-  final _Cell<Future<Map<String, dynamic>>?> _inFlightCell =
-      _Cell<Future<Map<String, dynamic>>?>(null);
+  final _cache = _Cell(_ContextCache());
 
   /// Cache TTL for this provider. Keep short for dynamic data, longer for static.
   Duration get cacheDuration => const Duration(minutes: 5);
-
-  bool get _cacheValid {
-    final ts = _timestampCell.value;
-    return _cacheCell.value != null &&
-        ts != null &&
-        DateTime.now().difference(ts) < cacheDuration;
-  }
 
   /// Override this instead of [getData] to implement the actual data collection.
   @protected
   FutureOr<Map<String, dynamic>> collect();
 
-  /// Clears the cached value, forcing the next call to hit [collect].
-  void clearCache() {
-    _cacheCell.value = null;
-    _timestampCell.value = null;
-  }
+  /// Forces the next call to collect fresh context. Pending callers can finish
+  /// with their original result without replacing the new cached value.
+  void clearCache() => _cache.value = _ContextCache();
 
   @override
   Future<Map<String, dynamic>> getData() {
-    if (_cacheValid) {
-      // Non-null by contract when _cacheValid is true.
-      return Future.value(_cacheCell.value!);
+    final cache = _cache.value;
+    final collectedAt = cache.collectedAt;
+    if (collectedAt != null &&
+        DateTime.now().difference(collectedAt) < cacheDuration) {
+      return Future.value(cache.data!);
     }
 
-    final inFlight = _inFlightCell.value;
-    if (inFlight != null) return inFlight;
-
-    final future = _safeCollect();
-    _inFlightCell.value = future;
-    return future.whenComplete(() => _inFlightCell.value = null);
+    return cache.inFlight ??= _safeCollect(cache).whenComplete(() {
+      cache.inFlight = null;
+    });
   }
 
-  Future<Map<String, dynamic>> _safeCollect() async {
+  Future<Map<String, dynamic>> _safeCollect(_ContextCache cache) async {
     try {
-      final result = await Future<Map<String, dynamic>>.value(collect());
+      final result = await collect();
       if (validateData(result)) {
-        _cacheCell.value = result;
-        _timestampCell.value = DateTime.now();
+        cache.data = result;
+        cache.collectedAt = DateTime.now();
       }
-      // If invalid, still return what we got (callers can inspect or ignore).
       return result;
     } catch (_) {
-      // Never throw from providers. Return empty map to keep the pipeline healthy.
       return <String, dynamic>{};
     }
   }

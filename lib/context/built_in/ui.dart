@@ -1,4 +1,6 @@
 import 'package:bug_handler/context/provider.dart';
+// Read the same inherited Material theme as apps on the supported Flutter floor.
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 
@@ -32,6 +34,7 @@ class UIContextProvider extends ContextProvider {
     final locale = Localizations.maybeLocaleOf(context);
     final navigator = Navigator.maybeOf(context);
     final route = ModalRoute.of(context);
+    final scheduler = SchedulerBinding.instance;
 
     return <String, dynamic>{
       'theme': {
@@ -96,7 +99,9 @@ class UIContextProvider extends ContextProvider {
             },
       'scheduler': {
         'timeDilation': timeDilation,
-        'frameTime': SchedulerBinding.instance.currentFrameTimeStamp.toString(),
+        'frameTime': scheduler.schedulerPhase == SchedulerPhase.idle
+            ? null
+            : scheduler.currentFrameTimeStamp.toString(),
       },
       if (_additional != null) ..._additional(),
     };

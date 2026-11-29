@@ -17,25 +17,28 @@ never import them; write the reporter in the app.
 
 ## Custom Reporter contract (the rules that are not obvious)
 
-1. `send(event)` returns `true` iff delivered. Return `false` ONLY for genuine
-   delivery failure - false re-queues the event into the durable outbox for
-   retry on the next `flush()`.
+1. Return `true` to acknowledge the event. Return `false` to request a retry.
+   The client enqueues a failed send when every configured reporter fails.
 2. When you skip an event on purpose (severity filter, `isReportable` policy,
    noise suppression), return TRUE. Returning false for skips makes the outbox
    grow forever with events you will never send.
-3. Never throw. Wrap the body in try/catch and return false on failure
-   (CompositeReporter swallows throws, but a throw still loses the outbox
-   enqueue distinction you want).
+3. Return `false` on a delivery error. `CompositeReporter` also treats a
+   thrown error as a failure and continues to the remaining reporters.
 4. Read the payload from `event.toMap()`. It is the sanitized payload embedded
    by the client. Building output from `event.context`/`event.exception` fields
    directly bypasses every sanitizer - a privacy bug.
 5. After outbox replay, `event.exception` is a `SerializedException`, not the
    original subtype. Type checks like `event.exception is ValidationException`
    silently stop matching for replayed events; prefer payload fields
-   (`payload['exception']['type']`) when filtering must survive replay.
+   when filtering must survive replay. Check that the exception is a map before
+   reading its type or message. A filter or size budget may have removed or
+   replaced the whole field.
 6. Reporters run in ClientConfig order inside a CompositeReporter; ANY true
    marks the whole delivery successful (no outbox). Order side-effecting
    reporters first if that matters.
+7. For a JSON upload, pass `ReportAttachment.fromEvent(event).bytes` with the
+   attachment's `name` and `mimeType`. Use the protected `generateFile` only in
+   native implementations whose consumer requires a filesystem path.
 
 Full working `SentryReporter` (transport-only Sentry, skip semantics, level
 mapping) and `LoggerReporter` templates: Patterns A and B in
@@ -47,7 +50,7 @@ what bug_handler already owns).
 
 ```dart
 class CartContextProvider extends ContextProvider with CachedContextProvider {
-  const CartContextProvider(this.cart);
+  CartContextProvider(this.cart);
   final CartService cart;
 
   @override
@@ -105,7 +108,7 @@ that is Policy/Reporter territory. Keep them pure; return `e.copyWith(...)`.
 
 "Send our bug_handler reports to Crashlytics" -> new `CrashlyticsReporter extends
 Reporter` in the app's reporting module: `send` maps
-`event.toMap()` into `FirebaseCrashlytics.instance.recordError(exception:
-payload['exception']['devMessage'], reason: ..., information: [...])`, returns
-false only on thrown delivery errors; registered after ConsoleReporter; unit
-test with a fabricated event; smoke test confirms masked payload in console.
+the retained message, stack and diagnostic fields in `event.toMap()` into
+the Crashlytics call. Test with a payload whose message is redacted and a
+second payload whose exception field was removed. Confirm that both preserve
+the configured privacy rules at the reporter.

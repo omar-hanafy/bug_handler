@@ -1,15 +1,13 @@
 # Production integration patterns
 
-Patterns distilled from real apps shipping bug_handler 1.0.0-dev.5. Use them as
-templates; adapt names to the host project.
+These examples use the 1.0.0-dev.7 API.
 
 ## Pattern A: Sentry as transport only (custom Reporter)
 
-The shipped Sentry adapter file is empty; this is the proven shape. bug_handler
-owns capture/normalize/sanitize/policy; Sentry is a dumb delivery sink.
+Add `sentry_flutter` to the app and send the serialized payload through a
+custom reporter.
 
 ```dart
-// pubspec: add sentry_flutter yourself.
 import 'package:bug_handler/bug_handler.dart';
 import 'package:sentry_flutter/sentry_flutter.dart';
 
@@ -18,41 +16,42 @@ class SentryReporter extends Reporter {
 
   @override
   Future<bool> send(ReportEvent event) async {
-    // Intentional skips return TRUE so the event is not re-queued to the outbox.
-    if (_shouldSkip(event)) return true;
     try {
-      // ALWAYS read the sanitized payload. event.context would bypass sanitizers.
       final payload = event.toMap();
+      final exception = payload['exception'];
+      final fields = exception is Map<String, dynamic> ? exception : const {};
+      final fingerprints = payload['fingerprints'];
       await Sentry.captureEvent(
         SentryEvent(
-          message: SentryMessage(event.exception.devMessage),
-          level: switch (event.exception.severity) {
-            Severity.critical => SentryLevel.fatal,
-            Severity.error => SentryLevel.error,
-            Severity.warning => SentryLevel.warning,
-            Severity.info => SentryLevel.info,
+          message: SentryMessage(fields['devMessage']?.toString() ?? 'Bug report'),
+          level: switch (fields['severity']) {
+            'critical' => SentryLevel.fatal,
+            'error' => SentryLevel.error,
+            'warning' => SentryLevel.warning,
+            'info' => SentryLevel.info,
+            _ => null,
           },
-          fingerprint: event.fingerprints,
-          extra: payload,
+          fingerprint: fingerprints is List ? fingerprints.whereType<String>().toList() : null,
+          contexts: Contexts()..['bug_handler'] = payload,
         ),
       );
-      return true;
+      return true; // This reporter acknowledges the handoff to the SDK.
     } catch (_) {
       return false; // genuine delivery failure -> client enqueues to outbox
     }
   }
-
-  bool _shouldSkip(ReportEvent event) {
-    // isReportable is NOT enforced by the pipeline; enforce your policy here.
-    if (event.exception.severity == Severity.info) return true;
-    if (!event.exception.isReportable) return true;
-    return false;
-  }
 }
 ```
 
-Bootstrap side: initialize Sentry yourself and disable its automatic Dart error
-capture so bug_handler stays the single owner of capture:
+If the app suppresses events based on `isReportable`, preserve that decision
+through replay. A transform can record the boolean in the payload so the
+reporter can check it on both initial and queued sends. The current migration
+fixture shows this pattern.
+
+When bug_handler owns `PlatformDispatcher.onError`, disable Sentry’s
+dispatcher integration during Sentry initialization. Install the app’s
+framework error handler afterwards. A previous framework handler that also
+reports to Sentry can duplicate a delivery if both handlers capture it.
 
 ```dart
 await SentryFlutter.init(
@@ -60,8 +59,6 @@ await SentryFlutter.init(
     options
       ..dsn = dsn
       ..environment = mode.name;
-    // Keep ONLY transport: remove Sentry's own error hooks so they do not
-    // double-report what bug_handler already captures.
     options.integrations.removeWhere((i) => i is OnErrorIntegration);
   },
 );
@@ -80,11 +77,12 @@ class LoggerReporter extends Reporter {
 
   @override
   Future<bool> send(ReportEvent event) async {
-    final line = '[bug] ${event.exception.runtimeType}: ${event.exception.devMessage}';
-    switch (event.exception.severity) {
-      case Severity.critical || Severity.error: logger.error(line);
-      case Severity.warning: logger.warn(line);
-      case Severity.info: logger.info(line);
+    final payload = event.toMap();
+    final line = '[bug] ${event.toJson()}';
+    switch (payload['exception']) {
+      case {'severity': 'critical' || 'error'}: logger.error(line);
+      case {'severity': 'warning'}: logger.warn(line);
+      default: logger.info(line);
     }
     return true; // local logging counts as delivered; nothing accumulates in outbox
   }
@@ -128,9 +126,11 @@ Future<void> main() async {
 }
 ```
 
-Use `BugReportBindings.runAppWithReporting` instead when the app has no such
-ordering constraints; it does all of the above (plus an isolate error listener)
-in one call. Do not use both: double wiring double-reports.
+For a fresh bootstrap, call `BugReportBindings.runAppWithReporting` before
+initializing Flutter. It creates the guarded zone and installs the handlers.
+If startup code already initialized Flutter, call the helper from that same
+zone and handle uncaught async errors there. Choose one capture handler per
+error source and call `flush()` explicitly when you want to retry old reports.
 
 ## Pattern D: config shapes seen in production
 
