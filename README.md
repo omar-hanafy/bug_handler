@@ -13,7 +13,7 @@ It gives you:
 * Developer‑friendly **guard** helpers, a **Result** type, and a **Flutter ErrorBoundary** widget.
 * A typed **exception** hierarchy that standardizes error shape and severity across domains.
 
-> Package entrypoint: `package:bug_handler/bug_handler.dart` re‑exports all public APIs.
+> Import `package:bug_handler/bug_handler.dart` for the reporting APIs. Flutter bindings, the error boundary and HTTP status helpers have separate imports.
 
 ---
 
@@ -39,7 +39,7 @@ codex plugin add bug-handler@bug-handler
 
 Start a **new session** after installing (required by Codex; in Claude Code run `/reload-plugins` or restart).
 
-The plugin ships seven skills that activate automatically when relevant, or explicitly via `/bug-handler:<skill>` (Claude Code) and `$<skill>` (Codex): `setup-reporting`, `guard-workflow`, `extend-pipeline`, `tune-privacy`, `diagnose-reporting`, `migrate-legacy-api` (0.0.1-dev.x -> 1.0.0-dev.x), `audit-error-handling`.
+The plugin covers setup, guards, custom reporters, privacy, diagnosis and code review. For upgrades, use `migrate-legacy-api` for 0.0.1-dev.x or `migrate-dev6-to-dev7` for 1.0.0-dev.6.
 
 Example prompts:
 
@@ -47,7 +47,7 @@ Example prompts:
 * "Why do errors from staging never arrive in our backend?" 
 * "Migrate this project off the old BugReporter API."
 
-Trust note: the plugin contains only instructions, reference markdown, and illustrative fixtures - no hooks, MCP servers, or executable scripts. Skills target bug_handler >= 1.0.0-dev.5. Full documentation, troubleshooting, update/removal instructions: [doc/ai-plugin.md](https://github.com/omar-hanafy/bug_handler/blob/main/doc/ai-plugin.md).
+The plugin contains instructions, reference material and illustrative fixtures. The current guidance covers dev.7, with migrations for older versions. [Installation and troubleshooting](https://github.com/omar-hanafy/bug_handler/blob/main/doc/ai-plugin.md).
 
 ---
 
@@ -82,18 +82,26 @@ Trust note: the plugin contains only instructions, reference markdown, and illus
 
 ## Installation
 
-Add the package to yaml:
+Version 1.0.0-dev.7 requires Flutter 3.38.1 or later. Add it to your app’s `pubspec.yaml`.
 
 ```yaml
 dependencies:
-  bug_handler: ^<latest>
+  bug_handler: ^1.0.0-dev.7
 ```
 
-Then import:
+Import the main library in your app.
 
 ```dart
 import 'package:bug_handler/bug_handler.dart';
 ```
+
+**Upgrading from dev.6.** Native reporters and provider plugin injections keep
+their existing APIs. For a shared browser/native reporter, replace a file used
+for upload with the [attachment reporter](#reporters). For browser tests with
+injected plugins, switch to [provider readers](#testing--tips). Browser share
+tests that intercepted `SharePlatform.instance` should now exercise Web Share
+or the download. Check [exception equality](#exceptions-overview) if your app
+uses exceptions as state values or map keys.
 
 ---
 
@@ -102,24 +110,18 @@ import 'package:bug_handler/bug_handler.dart';
 Initialize once during app bootstrap and run your app under the provided bindings:
 
 ```dart
-import 'package:flutter/foundation.dart' show kReleaseMode;
 import 'package:bug_handler/bug_handler.dart';
+import 'package:bug_handler/flutter/bindings.dart';
+import 'package:flutter/foundation.dart' show kReleaseMode;
+
+import 'app.dart' show MyApp;
 
 Future<void> main() async {
-  WidgetsFlutterBinding.ensureInitialized();
-
   await BugReportBindings.runAppWithReporting(
     app: () => const MyApp(),
     config: ClientConfig(
       environment: kReleaseMode ? 'prod' : 'dev',
-      baseProviders: [
-        AppContextProvider(),
-        DeviceContextProvider(),
-      ],
-      additionalProviders: [
-        NetworkContextProvider(),
-        // Add user/session provider at login time if desired (see below).
-      ],
+      baseProviders: [AppContextProvider()],
       sanitizers: [
         DefaultSanitizer(),
         MaxDepthSanitizer(maxDepth: 8),
@@ -134,10 +136,7 @@ Future<void> main() async {
         rateLimit: RateLimit(20, Duration(minutes: 1)),
         dedupe: DedupeStrategy.windowed(Duration(seconds: 30)),
       ),
-      reporters: [
-        ConsoleReporter(prettyJson: false),
-        ShareReporter(), // enables “Report” UX and manual sharing
-      ],
+      reporters: const [ConsoleReporter()],
       maxBreadcrumbs: 100,
     ),
   );
@@ -225,7 +224,7 @@ class ClientConfig {
 * `minSeverity`: drop events less severe than threshold.
 * `reportHandled`: include caught errors, not only crashes.
 * `environments`: required environment allow‑list (empty = all).
-* `sampling`: probability [0..1] for dropping before runtime gates.
+* `sampling` controls the fraction of eligible events kept for delivery. The default is `1.0`.
 * `rateLimit`: `RateLimit(maxEvents, perWindow)`.
 * `dedupe`: `DedupeStrategy.windowed(window)`; drop repeated fingerprints within window.
 
@@ -235,20 +234,11 @@ Canonical, serializable event (`core/event.dart`):
 
 * Immutable with JSON serializer (`toJson`) and `fromJson`.
 * Contains `exception` (typed), `context`, `breadcrumbs`, `fingerprints`, `attachments`, `handled` and `timestamp`.
-* `withPayload` embeds a **pre‑sanitized** map so downstream reporters and the outbox store the safe version.
+* `BugReportClient.createEvent` and `capture` apply your configured sanitizers. A directly constructed event serializes its fields as supplied. `report(event)` uses the prepared event and does not run sanitizers again.
+* Reporters should read `toMap()` or `toJson()` for every value they output. The typed `exception` and `context` on a newly captured event still hold the values from before sanitization.
 
 ```dart
-final event = ReportEvent(
-  id: ReportEvent.generateId(),
-  exception: e,
-  context: {...},
-  breadcrumbs: [...],
-  fingerprints: ['...'],
-  handled: true,
-  timestamp: DateTime.now(),
-);
-
-// Convert to sanitized JSON for persistence/delivery:
+final event = await BugReportClient.instance.createEvent(e);
 final json = event.toJson();
 ```
 
@@ -258,32 +248,32 @@ Base contract in `context/provider.dart`:
 
 * `ContextProvider` is immutable and returns a `FutureOr<Map<String, dynamic>> getData()`.
 * `manualReportOnly` lets you include heavy or sensitive data **only** for user‑initiated reports.
-* `CachedContextProvider` adds automatic caching with TTL and in‑flight deduplication. Providers never throw; they return `{}` on failure.
+* `CachedContextProvider` shares in-flight reads and caches successful results for its TTL. Call `clearCache()` to force the next read to collect fresh data, even while an older read is finishing.
 
 Built‑ins:
 
 1. **AppContextProvider** (`built_in/app.dart`)
 
    * Package metadata: `appName`, `packageName`, `version`, `buildNumber`, `buildSignature`, `installerStore`.
-   * Lightweight signals: network `interfaces` (from `connectivity_plus`), battery `level` (from `battery_plus`, `-1` if unavailable).
-   * Cache: 2 minutes. Supports `additional()` hook.
+   * Lightweight signals: network `interfaces` (from `connectivity_plus`), battery `level` (from `battery_plus`, `-1` when the read throws). On web the plugin returns `0` if the browser battery API is unavailable.
+   * Cache: 2 minutes. Supports `additional()` hook. The web default looks up the app's `version.json` through the registered package-info plugin. If your app already loaded package metadata from a custom CDN or seeded the plugin's mock cache, pass it through `AppContextProvider.withReaders(readPackage: …)`. See the [dev.6 migration example](https://github.com/omar-hanafy/bug_handler/blob/main/plugins/bug-handler/skills/migrate-dev6-to-dev7/SKILL.md#browser-package-metadata).
 
 2. **DeviceContextProvider** (`built_in/device.dart`)
 
    * Platform‑specific device info via `device_info_plus`.
-   * Returns only helpful diagnostic fields and respects privacy by default.
+   * Device fields can include a host name, user name or stable device identifier, depending on the platform. Use a filter to remove fields you don't want to report.
    * Cache: 1 hour. On error, minimal `{ platform: ... }` fallback.
 
 3. **NetworkContextProvider** (`built_in/network.dart`)
 
-   * Normalized active `interfaces` via `connectivity_plus`.
-   * If on Wi‑Fi, optionally collects `wifi` details (SSID/BSSID/IPs) via `network_info_plus` when accessible.
+   * Normalized active `interfaces` via `connectivity_plus`. The browser plugin maps the online flag to `wifi` and the offline flag to `none`. It cannot identify the actual network transport.
+   * On native Wi‑Fi, attempts to collect SSID, BSSID and IP addresses when the platform permits it. The default browser provider reports interfaces and omits these Wi‑Fi details. Remove `context.network.wifi` with a deny-list filter if those fields are unsuitable for delivery.
    * Cache: 1 minute.
 
 4. **UIContextProvider** (`built_in/ui.dart`)
 
    * **manualReportOnly = true**.
-   * Captures theme, color scheme, text theme sizes, platform, MediaQuery metrics (size, DPR, padding/insets, text scaling, orientation), locale, text direction, Navigator state, scheduler timing. Requires a `BuildContext`. Includes color serialization helpers via `flutter_helper_utils`.
+   * Captures theme, color scheme, text theme sizes, platform, MediaQuery metrics (size, DPR, padding/insets, text scaling, orientation), locale, text direction, Navigator state and scheduler timing. Requires a `BuildContext`.
 
 5. **UserContextProvider** (`built_in/user.dart`)
 
@@ -317,10 +307,9 @@ Register it via config or at runtime with `BugReportClient.instance.addContextPr
 
 Defined in `privacy/sanitizers.dart` and `privacy/filters.dart`.
 
-Sanitizers run **before** payload storage and delivery:
+Configure sanitizers explicitly. The default `ClientConfig.sanitizers` list is empty. The client runs them in order before storing or delivering an event.
 
-* **DefaultSanitizer**: masks by **key** (e.g., `password`, `token`, `email`, `phone`, device/PII keys) and by **content** heuristics (JWTs, AWS Access Key IDs, bearer tokens, long token‑like strings, credit‑card‑like numbers). Uses `SensitiveFieldMatcher` + `MaskingStrategy`.
-  Content heuristics keep structure but mask the inner parts.
+* **DefaultSanitizer** matches built-in and custom sensitive keys across case, spaces, dashes and underscores. For example, `accessToken` and `access_token` match the same rule. The default field mask fully hides values of up to three characters. Content checks also mask token-like strings and card-like numbers. Report and breadcrumb timestamps generated by the package stay readable.
 
 * **RegexValueSanitizer**: global value rewrites via regex rules.
 
@@ -328,7 +317,7 @@ Sanitizers run **before** payload storage and delivery:
 
 * **TruncatingSanitizer**: caps string length, list length, and map entry count.
 
-* **SizeBudgetSanitizer**: keeps the final JSON under `maxBytes` by dropping large top‑level entries first (pins `exception`, `timestamp`, `fingerprints` by default) and marks with `<redacted:size>`.
+* **SizeBudgetSanitizer** limits the UTF-8 size of the JSON, marking or removing top-level values as needed. It retains `exception`, `timestamp` and `fingerprints` as long as the budget allows. The smallest result is `{}`, which uses two bytes.
 
 * **FilterSanitizer** wraps a **DataFilter** (see below) to perform allow/deny operations.
 
@@ -341,7 +330,7 @@ Filters operate on arbitrary nested maps using dotted paths and wildcards:
   * `a.**.c` match any depth from `a` to `c`
   * `**.token` any key named `token` anywhere
 
-**AllowListFilter** keeps only specific paths; **DenyListFilter** removes matching paths.
+**AllowListFilter** keeps the selected fields together on each matching list element. **DenyListFilter** removes matching paths. For example, `context.network.**` removes the whole network subtree. Empty paths are ignored.
 
 Example configuration:
 
@@ -377,7 +366,7 @@ final config = ClientConfig(
 );
 ```
 
-> Sanitizers and filters never mutate inputs in place. They return new maps. Providers and the client never throw on sanitization errors.
+> Use `captureSafely` when a custom sanitizer or storage failure must leave the calling code free to continue. `capture` exposes those errors to its caller.
 
 ### Reporters
 
@@ -388,11 +377,36 @@ abstract class Reporter {
   const Reporter();
   Future<bool> send(ReportEvent event);           // required
   Future<bool> share(ReportEvent event) async => false; // optional
-  // Helpers to generate a stable JSON file for sharing or persistence:
-  @protected Future<File> generateFile(ReportEvent event, { String? fileName, Directory? directory });
   @protected String defaultFileName(ReportEvent event);
 }
 ```
+
+For an upload that accepts bytes, build a `ReportAttachment` on any target.
+It snapshots the retained payload as UTF-8 JSON and supplies its media type
+and a sanitized file name. Each read of `bytes` gives the caller a fresh
+`Uint8List`. Pass your own file name if the receiver requires one.
+
+```dart
+class AttachmentReporter extends Reporter {
+  const AttachmentReporter(this.upload);
+
+  final Future<bool> Function(ReportAttachment attachment) upload;
+
+  @override
+  Future<bool> send(ReportEvent event) async {
+    try {
+      return await upload(ReportAttachment.fromEvent(event));
+    } catch (_) {
+      return false;
+    }
+  }
+}
+```
+
+The upload callback can pass `attachment.bytes`, `attachment.mimeType` and
+`attachment.name` to a multipart client. A native reporter that needs a real
+file can still call `await generateFile(event, directory: directory)` from
+its subclass. Keep that reporter and its `dart:io` import in native code.
 
 Built‑ins:
 
@@ -400,14 +414,19 @@ Built‑ins:
   Fans out to multiple reporters. A send is considered successful if **any** reporter succeeds. Swallows individual failures to keep the pipeline resilient.
 
 * **ConsoleReporter** (`reporters/console_reporter.dart`)
-  Logs a compact summary to debug console. Good for development.
+  Logs a compact summary of the serialized payload, including only retained message and stack fields.
   Options: `enabled`, `prettyJson` (log full payload), `maxContextKeysPreview`, `maxMessageLength`.
 
 * **ShareReporter** (`reporters/share_reporter.dart`)
-  Generates a `.json` file and invokes the platform share sheet via `share_plus`.
-  Useful for user‑initiated reporting or when remote delivery isn’t available.
-  Options: `subjectPrefix`, `textBuilder`, `fileNameBuilder`.
-  `send()` delegates to `share()` so you can include it in any pipeline.
+  Native targets use the registered `share_plus` implementation. Browsers offer the JSON file through Web Share when file sharing is available and start a download otherwise. The default subject, body and attachment use the serialized payload. Native sharing adds a unique suffix to the default file name on each handoff. Use `fileNameBuilder` for a specific name. Custom `textBuilder` and `fileNameBuilder` callbacks receive the event and should read `event.toMap()`.
+  In `ClientConfig.reporters`, `send()` invokes sharing for automatic reports and retries too. For an explicit share button, create a manual event and pass it to `share()` directly.
+
+  ```dart
+  final event = await BugReportClient.instance.createEvent(error, manual: true);
+  final handedOff = await const ShareReporter().share(event);
+  ```
+
+  A dismissal or failed share returns `false`. Starting a browser download or handing the attachment to a platform that provides no completion feedback returns `true`. Calling a reporter directly bypasses the client’s delivery policy.
 
 Adapters (stubs provided; implement in your app layer):
 
@@ -435,13 +454,9 @@ class MyApiReporter extends Reporter {
 
 ### Outbox
 
-Durable queue in `core/outbox.dart`:
+The client queues an event when the rate limit is reached or every reporter fails. Native apps store the serialized payload under `bug_report_outbox` in the app’s documents directory. Web apps use the origin’s `localStorage`, so the queue survives a reload while that site data is retained.
 
-* Stores each sanitized event as `<id>.json` under `Documents/bug_report_outbox`.
-* `enqueue(event)` is called automatically when send fails or when rate‑limited.
-* `pending()` lists chronologically.
-* `ack(id)` removes a file after successful delivery.
-* `flushWith(pipeline)` iterates pending and sends via the current reporter pipeline.
+`flush()` sends the saved payload to the current reporters. Filters may remove or rewrite the event ID, timestamp or exception without preventing replay. A successful send acknowledges the original queue entry. Failed deliveries stay pending. Generated IDs distinguish captures within the same clock tick. Treat them as opaque if you use them as backend keys.
 
 You can trigger flush at strategic times (e.g., app resume, connectivity available):
 
@@ -474,12 +489,14 @@ BugReportClient.instance.addBreadcrumb(
 
 * `FlutterError.onError` (build/layout/paint errors).
 * `ui.PlatformDispatcher.onError` (unhandled errors crossing framework boundaries).
-* `runZonedGuarded` to catch uncaught async errors.
-* An isolate error listener to receive errors from other isolates.
+* A guarded zone for uncaught async errors when the helper initializes Flutter.
+* An error listener for the current isolate on native platforms.
 
 Use:
 
 ```dart
+import 'package:bug_handler/flutter/bindings.dart';
+
 await BugReportBindings.runAppWithReporting(
   app: () => const MyApp(),
   config: myConfig,
@@ -490,13 +507,18 @@ await BugReportBindings.runAppWithReporting(
 );
 ```
 
-Framework errors are wrapped as **FlutterErrorException** and sent through your pipeline. The bindings never throw; they fail closed.
+Call the helper before `WidgetsFlutterBinding.ensureInitialized()` to run Flutter initialization and your app in the same guarded zone. If startup code already initialized Flutter, call the helper from that same zone. In that case the helper preserves your zone, and its existing error handling determines coverage of uncaught async errors. Framework and platform-dispatcher handlers still run when enabled. On web the helper skips the isolate listener.
+
+Framework errors reach the client as `FlutterErrorException` with `handled: false`.
 
 ### ErrorBoundary widget
 
 A pragmatic, local error boundary that shows a fallback UI when operations in its subtree fail and are **reported through the boundary**.
 
 ```dart
+import 'package:bug_handler/bug_handler.dart';
+import 'package:bug_handler/flutter/error_boundary.dart';
+
 class ProfileScreen extends StatelessWidget {
   const ProfileScreen({super.key});
 
@@ -517,9 +539,16 @@ class _ProfileContent extends StatelessWidget {
   Widget build(BuildContext context) {
     final boundary = ErrorBoundary.of(context);
     return ElevatedButton(
-      onPressed: boundary.guardAsyncCallback(() async {
-        await context.read<ProfileCubit>().load();
-      }, source: 'ProfileScreen.load'),
+      onPressed: () async {
+        try {
+          await boundary.guardFuture(
+            () => context.read<ProfileCubit>().load(),
+            source: 'ProfileScreen.load',
+          );
+        } on BaseException {
+          // The boundary captured the failure and shows the fallback.
+        }
+      },
       child: const Text('Load profile'),
     );
   }
@@ -528,9 +557,9 @@ class _ProfileContent extends StatelessWidget {
 
 Helpers on `ErrorBoundaryState`:
 
-* `guardFuture`, `guardCallback`, `guardAsyncCallback`, `guardStream` — normalize, display fallback, and report.
+* The guards display the fallback and capture failures automatically, excluding manual-only providers. Their normalized errors still reach the caller. A guarded stream forwards the normalized error with its source stack trace before later data or completion.
 * `show(BaseException)` — manually display an error in this boundary.
-* The default fallback provides “Retry” and “Report” (manual share) actions. Customize via `fallbackBuilder`.
+* The fallback’s **Report** button captures the displayed error again with `manual: true`. It collects manual-only providers and sends through the configured reporters under normal policy. Dedupe can suppress a recent automatic report of the same type. **Retry** clears the fallback and calls `onRetry`.
 
 ---
 
@@ -569,6 +598,8 @@ Include a `source` string to improve grouping via fingerprints.
 ## Exceptions overview
 
 All exceptions extend `BaseException` (`exceptions/base_exception.dart`) which is immutable, equatable, severity‑aware, and carries `userMessage`, `devMessage`, optional `cause`, optional `stack`, and immutable `metadata`.
+
+Version 1.0.0-dev.7 accepts Equatable 2.x and 3.x. With Equatable 3, values of different runtime types can compare equal inside exception metadata or custom `props` when their `==` agrees. If your app relies on the type distinction, keep `equatable: ^2.0.8` or include a type discriminator in the compared values.
 
 Key types:
 
@@ -652,7 +683,7 @@ Implement `ContextProvider` (optionally with `CachedContextProvider`) and add vi
 
 ### Custom reporters
 
-Implement `Reporter.send`. Use `generateFile` and `defaultFileName` helpers for share/upload scenarios.
+Implement `Reporter.send` using `event.toMap()`, `event.toJson()` or a JSON attachment. See the [attachment reporter example](#reporters).
 
 ### Custom sanitizers/filters
 
@@ -663,13 +694,23 @@ Compose `SanitizerChain`. Wrap `AllowListFilter`/`DenyListFilter` via `FilterSan
 ## Testing & tips
 
 * Prefer `ConsoleReporter` in dev/test. Set `prettyJson: true` when you need full payload dumps.
-* Inject dependencies into providers for determinism:
+* For tests that run in a browser and on the VM, supply the readings each provider needs. Other readings keep their platform defaults.
 
-  * `AppContextProvider(packageInfo: fake, battery: fake, connectivity: fake)`
-  * `DeviceContextProvider(deviceInfo: fake)`
-  * `NetworkContextProvider(connectivity: fake, info: fake)`
+  ```dart
+  final app = AppContextProvider.withReaders(readBatteryLevel: () => 75);
+  final device = DeviceContextProvider.withReader(() => {'platform': 'test'});
+  final network = NetworkContextProvider.withReaders(
+    readInterfaces: () => ['wifi'],
+    readWifi: () => (ssid: 'Guest', bssid: null, ipv4: null, ipv6: null),
+  );
+  ```
+
+  Native tests can keep using the dev.6 plugin arguments, including
+  `AppContextProvider(packageInfo: fakePackage, battery: fakeBattery)`,
+  `DeviceContextProvider(deviceInfo: fakeDevice)` and
+  `NetworkContextProvider(connectivity: fakeConnectivity, info: fakeNetwork)`.
 * Use `UserContextProvider(manualOnly: true)` to avoid collecting PII automatically.
-* Add a meaningful `source` string in `guard(...)` calls to improve dedupe and breadcrumbs.
+* Use a stable `source` label to identify where a failure occurred. The client’s default dedupe groups by exception type.
 * If you rely on Outbox, call `flush()` on app resume or when connectivity returns.
 
 ---
@@ -694,11 +735,11 @@ Compose `SanitizerChain`. Wrap `AllowListFilter`/`DenyListFilter` via `FilterSan
 * **Battery level is ‑1**
   That’s the fallback when a platform doesn’t support battery queries.
 
-* **Outbox files accumulate**
+* **Queued reports accumulate**
   Ensure you include at least one reporter that can succeed in your runtime environment, and call `flush()` at appropriate times.
 
 * **“Report” button does nothing**
-  Include `ShareReporter` in your pipeline to enable user‑initiated sharing from the default ErrorBoundary fallback.
+  Check the configured reporters and policy, especially the dedupe window after a guarded failure. If the button should open a share sheet for each tap, use a custom `fallbackBuilder` and the explicit sharing example above.
 
 ---
 
@@ -708,10 +749,10 @@ Compose `SanitizerChain`. Wrap `AllowListFilter`/`DenyListFilter` via `FilterSan
 A: Set `manual: true` in `createEvent/capture` or use the ErrorBoundary’s “Report” action. Manual mode includes `manualReportOnly` providers (like `UIContextProvider` and any of your own manual‑only providers).
 
 **Q: How are duplicates detected?**
-A: The client computes fingerprints from exception type, optional `metadata.source`, top stack frame, and a hash of `devMessage`. Events with the same primary fingerprint within the configured dedupe window are dropped.
+A: The client uses the first fingerprint, normally the exception type. Two failures of the same type can deduplicate within the configured window even when their messages, sources or stacks differ.
 
-**Q: Will providers or reporters ever throw?**
-A: No. Providers and the client are defensive and return `{}` / `false` on failure. The pipeline is designed not to crash your app.
+**Which capture method should I use inside an error handler?**
+`captureSafely` contains failures from reporting and skips capture before initialization. Use `capture` when you need the created event or want to handle a sanitizer or outbox failure. For a delivery result, pass a created event to `report` and check its boolean return value.
 
 **Q: How is HTTP severity determined in `ApiException`?**
 A: `HttpStatusCodeInfo` maps status codes to severity: 5xx → error, 401/403 → warning, 404 → info, 429 → warning, otherwise error. It also provides user/dev messages and retry hints you can use in your UX.
@@ -723,7 +764,7 @@ A: `ReportEvent.attachments` exists in the model. Implement a custom reporter th
 
 ## File map (what’s in this package)
 
-* **`bug_handler.dart`** — convenience exports for all public APIs.
+* **`bug_handler.dart`** — core reporting types, providers, exceptions, sanitizers and reporters.
 * **Context**
   `context/provider.dart`, `context/built_in/{app,device,network,ui,user}.dart`
 * **Core**
@@ -762,7 +803,7 @@ ClientConfig(
 )
 ```
 
-**Privacy‑tight production**
+**Production with Wi-Fi details and email fields excluded**
 
 ```dart
 ClientConfig(
@@ -787,10 +828,7 @@ ClientConfig(
     rateLimit: RateLimit(10, Duration(minutes: 1)),
     dedupe: DedupeStrategy.windowed(Duration(seconds: 60)),
   ),
-  reporters: [
-    MyApiReporter(apiClient),
-    ShareReporter(subjectPrefix: 'Bug Report'),
-  ],
+  reporters: [MyApiReporter(apiClient)],
 )
 ```
 

@@ -4,18 +4,18 @@
 import 'package:bug_handler/bug_handler.dart';
 import 'package:bug_handler/flutter/bindings.dart'; // not exported by main entrypoint
 import 'package:bug_handler/flutter/error_boundary.dart';
+// Match the SDK Material widgets used by ErrorBoundary on Flutter 3.38.
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:sentry_flutter/sentry_flutter.dart'; // now an explicit app dependency
 
 enum AppEnv { dev, staging, prod }
 
 Future<void> main() async {
-  WidgetsFlutterBinding.ensureInitialized();
-
-  // Sentry is app-owned now (legacy sentryDsn is gone). Transport-only:
-  // remove Sentry's own error hook so bug_handler stays the single capturer.
   const dsn = String.fromEnvironment('SENTRY_DSN');
   if (dsn.isNotEmpty) {
+    // When Sentry initializes Flutter first, run the rest of startup in this
+    // same zone. The app owns uncaught async errors in an existing zone.
     await SentryFlutter.init((options) {
       options
         ..dsn = dsn
@@ -35,6 +35,7 @@ Future<void> main() async {
         environments: {'dev', 'staging', 'prod'},
       ),
       baseProviders: [AppContextProvider(), DeviceContextProvider()],
+      transforms: [recordSentryDecision],
       sanitizers: [DefaultSanitizer()],
       reporters: [
         if (dsn.isNotEmpty) const SentryReporter(),
@@ -43,22 +44,39 @@ Future<void> main() async {
   );
 }
 
-/// onPreSendReport(isReportable) had no direct equivalent: the current pipeline
-/// does NOT enforce isReportable, so the suppression moved INTO the reporter
-/// (skip -> return true so nothing is re-queued to the outbox).
+// Retain the old pre-send decision when a rate-limited event goes straight
+// to the outbox. Replayed exceptions use a generic type.
+ReportEvent recordSentryDecision(ReportEvent event) => event.copyWith(
+      context: {
+        ...event.context,
+        'sendToSentry': event.exception.isReportable &&
+            event.exception.severity != Severity.info,
+      },
+    );
+
 class SentryReporter extends Reporter {
   const SentryReporter();
 
   @override
   Future<bool> send(ReportEvent event) async {
-    if (!event.exception.isReportable) return true; // intentional skip
-    if (event.exception.severity == Severity.info)
-      return true; // old shouldReport
+    final payload = event.toMap();
+    final context = payload['context'];
+    if (context is! Map || context['sendToSentry'] != true) {
+      return true; // A missing or false opt-in intentionally skips delivery.
+    }
     try {
+      final exception = payload['exception'];
+      final message = switch (exception) {
+        {'devMessage': final String text} => text,
+        _ => 'Bug report',
+      };
+      final fingerprints = payload['fingerprints'];
       await Sentry.captureEvent(SentryEvent(
-        message: SentryMessage(event.exception.devMessage),
-        fingerprint: event.fingerprints,
-        extra: event.toMap(), // sanitized payload, never event.context
+        message: SentryMessage(message),
+        fingerprint: fingerprints is List
+            ? fingerprints.whereType<String>().toList()
+            : null,
+        contexts: Contexts()..['bug_handler'] = payload,
       ));
       return true;
     } catch (_) {
@@ -111,7 +129,8 @@ class ProfileScreen extends StatelessWidget {
 class MyApp extends StatelessWidget {
   const MyApp({super.key});
   @override
-  Widget build(BuildContext context) => const MaterialApp();
+  Widget build(BuildContext context) =>
+      const MaterialApp(home: ProfileScreen());
 }
 
 class Profile {}

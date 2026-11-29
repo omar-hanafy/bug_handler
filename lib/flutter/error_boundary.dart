@@ -5,6 +5,8 @@ import 'package:bug_handler/core/guard.dart';
 import 'package:bug_handler/exceptions/base_exception.dart';
 import 'package:bug_handler/exceptions/unexpected_exception.dart';
 import 'package:flutter/foundation.dart';
+// Use the host app's SDK Material theme and messenger on supported Flutter versions.
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 
 /// Signature for builders that render the fallback UI once an error is captured.
@@ -20,13 +22,14 @@ typedef ErrorFallbackBuilder = Widget Function(
 /// ### What it does well
 /// - Provides a **local** place to render a fallback UI when an operation in
 ///   this subtree fails and is **reported** through the boundary (e.g. via
-///   [guardFuture], [guardCallback], or [guardStream]).
+///   [ErrorBoundaryState.guardFuture], [ErrorBoundaryState.guardCallback], or
+///   [ErrorBoundaryState.guardStream]).
 /// - Integrates with your reporting pipeline via [BugReportClient].
 /// - Lets you decide the UX via [fallbackBuilder] or use a sensible default.
 ///
 /// ### What it doesn't try to do
 /// - It **does not** intercept framework build/layout/paint exceptions. Those
-///   should be wired globally via [BugReportBindings] (see `bindings.dart`).
+///   should be wired globally via `BugReportBindings` (see `bindings.dart`).
 ///
 /// ### Typical usage
 /// ```dart
@@ -48,9 +51,16 @@ typedef ErrorFallbackBuilder = Widget Function(
 ///     final boundary = ErrorBoundary.of(context);
 ///
 ///     return ElevatedButton(
-///       onPressed: boundary.guardAsyncCallback(() async {
-///         await context.read<ProfileCubit>().load();
-///       }, source: 'ProfileScreen.load'),
+///       onPressed: () async {
+///         try {
+///           await boundary.guardFuture(
+///             () => context.read<ProfileCubit>().load(),
+///             source: 'ProfileScreen.load',
+///           );
+///         } on BaseException {
+///           // The boundary captured the failure and shows the fallback.
+///         }
+///       },
 ///       child: const Text('Load profile'),
 ///     );
 ///   }
@@ -113,8 +123,7 @@ class ErrorBoundaryState extends State<ErrorBoundary> {
 
   // === Public helpers ========================================================
 
-  BaseException? _error;
-  bool _reporting = false;
+  _ErrorOccurrence? _occurrence;
 
   /// Guard an async operation and route failures into this boundary.
   Future<T> guardFuture<T>(
@@ -139,7 +148,9 @@ class ErrorBoundaryState extends State<ErrorBoundary> {
     );
   }
 
-  /// Wrap a synchronous callback (e.g., onTap) to capture thrown errors.
+  /// Wraps a synchronous callback, rethrowing the normalized error to its caller.
+  ///
+  /// Reports the error automatically and updates the fallback in a microtask.
   VoidCallback guardCallback(
     VoidCallback action, {
     String? source,
@@ -150,15 +161,8 @@ class ErrorBoundaryState extends State<ErrorBoundary> {
         action();
       } catch (e, s) {
         final normalized = _normalize(e, s, source: source);
-        scheduleMicrotask(() async {
-          await onError?.call(normalized);
-          _setError(normalized);
-          await _report(normalized);
-        });
-        // Re-throw so calling code can handle if it wants.
-        // In typical UI callbacks, this is fine and will still show fallback.
-        // ignore: only_throw_errors
-        throw normalized;
+        scheduleMicrotask(() => _captureAutomatic(normalized, onError));
+        Error.throwWithStackTrace(normalized, s);
       }
     };
   }
@@ -178,31 +182,37 @@ class ErrorBoundaryState extends State<ErrorBoundary> {
     };
   }
 
-  /// Transform a stream so errors are captured by this boundary.
+  /// Forwards data and normalized errors in source order.
+  ///
+  /// The returned single-subscription stream waits for [onError] and automatic
+  /// reporting before forwarding each error with its original stack trace.
   Stream<T> guardStream<T>(
     Stream<T> source, {
     String? sourceName,
     FutureOr<void> Function(BaseException e)? onError,
   }) {
-    late StreamController<T> controller;
-    controller = StreamController<T>(
-      sync: true,
-      onListen: () {
-        final sub = source.listen(
-          controller.add,
-          onError: (Object error, StackTrace stack) async {
-            final normalized = _normalize(error, stack, source: sourceName);
-            await onError?.call(normalized);
-            _setError(normalized);
-            await _report(normalized);
-            controller.addError(normalized, stack);
-          },
-          onDone: controller.close,
-          cancelOnError: false,
-        );
-        controller.onCancel = sub.cancel;
-      },
-    );
+    final controller = StreamController<T>(sync: true);
+
+    Future<void> forwardError(Object error, StackTrace stack) async {
+      final normalized = _normalize(error, stack, source: sourceName);
+      try {
+        await _captureAutomatic(normalized, onError);
+      } finally {
+        controller.addError(normalized, stack);
+      }
+    }
+
+    controller.onListen = () {
+      final subscription =
+          source.listen(controller.add, onDone: controller.close);
+      subscription.onError((Object error, StackTrace stack) {
+        subscription.pause(forwardError(error, stack));
+      });
+      controller
+        ..onPause = subscription.pause
+        ..onResume = subscription.resume
+        ..onCancel = subscription.cancel;
+    };
     return controller.stream;
   }
 
@@ -215,36 +225,60 @@ class ErrorBoundaryState extends State<ErrorBoundary> {
 
   void _setError(BaseException e) {
     if (!mounted) return;
-    setState(() => _error = e);
+    setState(() => _occurrence = _ErrorOccurrence(e));
     widget.onException?.call(e);
   }
 
-  Future<void> _report(BaseException e) async {
-    if (_reporting) return;
-    _reporting = true;
-    try {
-      await BugReportClient.instance.captureSafely(e, manual: true);
-    } finally {
-      _reporting = false;
-    }
+  Future<void> _captureAutomatic(
+    BaseException error,
+    FutureOr<void> Function(BaseException error)? onError,
+  ) async {
+    await onError?.call(error);
+    _setError(error);
+    await BugReportClient.instance.captureSafely(error);
   }
 
   void _retry() {
     if (!mounted) return;
-    setState(() => _error = null);
+    setState(() => _occurrence = null);
     widget.onRetry?.call();
   }
 
-  Future<void> _reportCurrent() async {
-    final error = _error;
-    if (error == null) return;
-    await _report(error);
+  Future<bool?> _reportManually(_ErrorOccurrence occurrence) async {
+    if (!mounted || _occurrence != occurrence || occurrence.reportingManually) {
+      return null;
+    }
+    occurrence.reportingManually = true;
+    try {
+      final client = BugReportClient.instance;
+      final event = await client.createEvent(occurrence.error, manual: true);
+      return await client.report(event);
+    } catch (_) {
+      return false;
+    } finally {
+      occurrence.reportingManually = false;
+    }
+  }
+
+  Future<void> _reportFromDefaultFallback(_ErrorOccurrence occurrence) async {
+    final delivered = await _reportManually(occurrence);
+    if (delivered == null || !mounted || _occurrence != occurrence) return;
+    final message =
+        delivered ? 'Error report delivered' : 'Delivery not confirmed';
+    final scaffold = Scaffold.maybeOf(context);
+    final messenger =
+        scaffold == null ? null : ScaffoldMessenger.maybeOf(scaffold.context);
+    if (messenger == null) {
+      setState(() => occurrence.inlineReportStatus = message);
+      return;
+    }
+    messenger.showSnackBar(
+      SnackBar(content: Text(message), duration: const Duration(seconds: 2)),
+    );
   }
 
   BaseException _normalize(Object error, StackTrace stack, {String? source}) {
     if (error is BaseException) return error;
-    // We assume an UnexpectedException type exists in the library.
-    // It should accept (cause, stack, user/dev messages, severity, etc.).
     return UnexpectedException(
       cause: error,
       stack: stack,
@@ -257,19 +291,23 @@ class ErrorBoundaryState extends State<ErrorBoundary> {
 
   @override
   Widget build(BuildContext context) {
-    final err = _error;
-    if (err == null) return widget.child;
+    final occurrence = _occurrence;
+    if (occurrence == null) return widget.child;
 
-    final builder = widget.fallbackBuilder ?? _defaultFallback;
-    return builder(context, err, _retry, _reportCurrent);
+    final builder = widget.fallbackBuilder;
+    if (builder != null) {
+      return builder(context, occurrence.error, _retry, () async {
+        await _reportManually(occurrence);
+      });
+    }
+    return _defaultFallback(context, occurrence);
   }
 
   Widget _defaultFallback(
     BuildContext context,
-    BaseException error,
-    VoidCallback onRetry,
-    Future<void> Function() onReport,
+    _ErrorOccurrence occurrence,
   ) {
+    final error = occurrence.error;
     final theme = Theme.of(context);
     final color = theme.colorScheme.error;
     final onColor = theme.colorScheme.onError;
@@ -335,27 +373,21 @@ class ErrorBoundaryState extends State<ErrorBoundary> {
                           backgroundColor: color,
                           foregroundColor: onColor,
                         ),
-                        onPressed: onRetry,
+                        onPressed: _retry,
                         icon: const Icon(Icons.refresh),
                         label: const Text('Retry'),
                       ),
                       OutlinedButton.icon(
-                        onPressed: () async {
-                          await onReport();
-                          if (context.mounted) {
-                            ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-                              const SnackBar(
-                                content: Text('Error report submitted'),
-                                duration: Duration(seconds: 2),
-                              ),
-                            );
-                          }
-                        },
+                        onPressed: () => _reportFromDefaultFallback(occurrence),
                         icon: const Icon(Icons.report),
                         label: const Text('Report'),
                       ),
                     ],
                   ),
+                  if (occurrence.inlineReportStatus case final message?) ...[
+                    const SizedBox(height: 8),
+                    Semantics(liveRegion: true, child: Text(message)),
+                  ],
                 ],
               ),
             ),
@@ -364,4 +396,12 @@ class ErrorBoundaryState extends State<ErrorBoundary> {
       ),
     );
   }
+}
+
+class _ErrorOccurrence {
+  _ErrorOccurrence(this.error);
+
+  final BaseException error;
+  bool reportingManually = false;
+  String? inlineReportStatus;
 }

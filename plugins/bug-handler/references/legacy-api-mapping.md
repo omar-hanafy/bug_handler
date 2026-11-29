@@ -44,7 +44,7 @@ Current-line projects use: `package:bug_handler/bug_handler.dart`,
 | `BugReporter.createReport(e, manualReport: true)` | `BugReportClient.instance.createEvent(e, manual: true)` | Param rename `manualReport` -> `manual` |
 | `BugReporter.reportException(e, force: true)` | `capture(e)` / `captureSafely(e)`; no `force` | To bypass gates entirely, call the pipeline's reporters yourself (rare) |
 | `clearAdditionalProviders()` | `clearContextProviders()` | |
-| `ManualReporter` | `ShareReporter` | `sendReport`/`shareReport` -> `send`/`share`; `generateReportFile` -> `generateFile` |
+| `ManualReporter` | `ShareReporter` | `sendReport`/`shareReport` -> `send`/`share`; `generateReportFile` -> native `generateFile` or portable `ReportAttachment.fromEvent` |
 | `SentryReporter` (built-in) | Write your own (empty stub shipped at `reporters/adapters/sentry.dart` is a placeholder with NO code) | |
 | `ErrorDisplayWidget` + `ErrorDisplayConfig` | `ErrorBoundary` + `fallbackBuilder` (`import 'package:bug_handler/flutter/error_boundary.dart'`) | Config object -> builder callback; retry/share -> onRetry/onReport params of the builder |
 | Barrel imports (`core/core.dart` etc.) | `package:bug_handler/bug_handler.dart` + `flutter/bindings.dart` + `flutter/error_boundary.dart` + `helpers.dart` as needed | |
@@ -75,6 +75,20 @@ Current-line projects use: `package:bug_handler/bug_handler.dart`,
 Remove from the app if only used via legacy re-exports, or add explicitly if
 still used directly: `sentry_flutter` (legacy re-exported it), `flutter_helper_utils`
 (legacy used it in Report.toMap). Current package needs none of these; it adds
-`dart_helper_utils` internally. SDK floors differ: legacy 0.0.1-dev.4 requires
-Dart ^3.11 / Flutter >= 3.41; current 1.0.0-dev.5+ requires Dart ^3.6 /
-Flutter >= 3.27.
+`dart_helper_utils` internally. Legacy 0.0.1-dev.4 requires Dart 3.11 and
+Flutter 3.41.1 or newer. Versions 1.0.0-dev.5 and dev.6 declared Flutter
+3.27.1, but their required platform plugins already need Flutter 3.38.1
+(Dart 3.10.0). Version 1.0.0-dev.7 declares this Flutter minimum directly.
+
+## Upgrading from 1.0.0-dev.6 to 1.0.0-dev.7
+
+- For a shared uploader, switch from `generateFile` to `ReportAttachment.fromEvent`
+  and send its bytes, media type and name. Native-only subclasses can keep
+  working with `File` and `Directory`.
+- Use provider readers for browser-side injection. The dev.6 plugin-object
+  constructors still work in native code. Browser sharing now runs through
+  Web Share or a download, so move browser tests off `SharePlatform` fakes.
+- The resolved Equatable major governs how exceptions compare values in
+  metadata and subclass `props`. Apps that distinguish runtime types whose
+  values compare equal can retain Equatable 2 or add an explicit type discriminator.
+  [Migration steps](../skills/migrate-dev6-to-dev7/SKILL.md)

@@ -1,4 +1,4 @@
-# bug_handler API quick reference (1.0.0-dev.5+)
+# bug_handler API quick reference (1.0.0-dev.7)
 
 Verified against package source. When in doubt, read the installed package source in
 `~/.pub-cache/hosted/pub.dev/bug_handler-<version>/lib/` instead of guessing.
@@ -107,10 +107,13 @@ Dart 3 pattern matching works: `switch (res) { case Ok(:final value): ...; case 
 
 Immutable. Fields: `id`, `exception`, `context`, `timestamp`, `fingerprints`,
 `breadcrumbs`, `attachments`, `handled`, plus an embedded pre-sanitized payload.
-`toMap()`/`toJson()` return the SANITIZED payload when present; custom reporters
-must read `event.toMap()`, never rebuild payloads from `event.context` (that would
-bypass sanitization). `ReportEvent.fromMap/fromJson` rehydrate outbox items using
+`createEvent` and `capture` embed the configured sanitizers’ result.
+`toMap()` and `toJson()` serialize a directly constructed event as supplied.
+`report(event)` consumes that representation as prepared. Custom reporters
+should read `event.toMap()` to honor the filters. `ReportEvent.fromMap/fromJson` rehydrate outbox items using
 `SerializedException` (original subtype is not preserved across outbox replay).
+Generated IDs are time-ordered and distinguish captures within the same
+clock tick. Treat the full ID as an opaque string.
 
 Fingerprints computed by the client: `[runtimeType, 'src:<metadata.source>',
 'frame:<top stack line>', 'msg:<hash(devMessage)>']` (src/frame included only when
@@ -123,18 +126,29 @@ abstract class Reporter {
   const Reporter();
   Future<bool> send(ReportEvent event);                  // required; true == delivered
   Future<bool> share(ReportEvent event) async => false;  // optional user-initiated share
-  @protected Future<File> generateFile(ReportEvent event, {String? fileName, Directory? directory});
   @protected String defaultFileName(ReportEvent event);
 }
 ```
 
+- `ReportAttachment.fromEvent(event, fileName: optionalName)` gives native and
+  web code a fresh `Uint8List` on each read of `bytes`, a sanitized `name` ending in
+  `.json`, and `mimeType` of `application/json`. It serializes `event.toJson()`.
+- Native subclasses also have the dev.6 protected
+  `Future<File> generateFile(ReportEvent event, {String? fileName, Directory? directory})`.
 - `CompositeReporter(reporters)`: fan-out; success if ANY reporter returns true;
   individual throws are swallowed.
-- `ConsoleReporter({enabled = true, prettyJson = false, maxContextKeysPreview = 12, maxMessageLength = 240})`:
-  debugPrint summary; returns true when enabled.
-- `ShareReporter({subjectPrefix = 'Bug Report', textBuilder, fileNameBuilder})`:
-  `send()` delegates to `share()` (platform share sheet via share_plus). A completed
-  share counts as delivery success for the whole pipeline.
+- `ConsoleReporter` logs a compact summary from the serialized payload.
+  `prettyJson` adds the full serialized JSON. Options include `enabled`,
+  `maxContextKeysPreview` and `maxMessageLength`.
+- `ShareReporter.send()` delegates to `share()` for automatic reports and
+  retries too. The default subject, text, file name and JSON use the serialized
+  payload. Custom text and file name builders receive the event and should read
+  `event.toMap()`. Native uses the registered share plugin and appends a unique
+  suffix to the default name on each handoff. Supply `fileNameBuilder` for a
+  specific name. Web uses Web Share for supported files or starts a download
+  if file sharing is unavailable.
+  A dismissal or thrown error returns `false`. A platform handoff without
+  completion feedback counts as success.
 
 ## Context providers (context/)
 
@@ -153,33 +167,47 @@ mixin CachedContextProvider on ContextProvider { // TTL cache + in-flight dedupe
 ```
 
 Built-ins: `AppContextProvider` (name 'app', cache 2 min; package info, network
-interfaces, battery; DI params `packageInfo`, `battery`, `connectivity`, `additional`),
-`DeviceContextProvider` (name 'device', cache 1h; device_info_plus per platform; DI
-`deviceInfo`), `NetworkContextProvider` (name 'network', cache 1 min; interfaces +
-optional wifi ssid/bssid/ip; DI `connectivity`, `info`), `UIContextProvider(context)`
+interfaces, battery, optional `additional` fields), `DeviceContextProvider`
+(name 'device', cache 1h; device or browser details), `NetworkContextProvider`
+(name 'network', cache 1 min; interfaces, plus permitted native Wi-Fi details),
+`UIContextProvider(context)`
 (name 'ui', manualReportOnly = true, needs BuildContext), `UserContextProvider`
 (name 'user'; `id`, `email`, `role`, `tenantId`, `traits`, `manualOnly` flag).
 
+For portable injections use `AppContextProvider.withReaders(readPackage: …,
+readBatteryLevel: …, readInterfaces: …)`, `DeviceContextProvider.withReader(readDevice)`
+and `NetworkContextProvider.withReaders(readInterfaces: …, readWifi: …)`. App
+and network readers are optional and can return their values synchronously
+or asynchronously. The package and Wi-Fi records are `AppPackageData` and
+`WifiContextData`. Native constructors still accept the dev.6 plugin instances
+(`packageInfo`, `battery`, `connectivity`, `deviceInfo`, `info`). On web,
+`readPackage` can supply an app-owned cached package or use the app's custom
+manifest URL. The registered browser connectivity plugin reports `wifi` for
+online and `none` for offline. Browser battery readings can be `0` when the
+browser lacks a battery API, or `-1` when the provider catches a read error.
+
 ## Sanitizers and filters (privacy/)
 
-Pipeline: `event.toMap()` -> each `Sanitizer.sanitize(map)` in ClientConfig order.
+The client runs each configured sanitizer in order on `event.toMap()`. The
+default list is empty.
 
 - `DefaultSanitizer({matcher, fieldMask, contentMask, enableContentBasedDetection = true})`
-  masks by key (auth/passwords/financial/PII/device keys, case- and
-  underscore/dash-insensitive) and by content (JWTs, `AKIA|ASIA` AWS key ids,
-  bearer strings, ANY `[A-Za-z0-9-_.]{24,}` token-like string, and any string whose
-  digit count is 13..19 -> card masking). Extend keys via
+  matches built-in and custom keys across case, whitespace, dashes and underscores.
+  The default field mask fully hides strings of up to three characters. The
+  content checks recognize token-like strings and card-like digit counts.
+  Encoded report and breadcrumb timestamps survive card detection. Extend keys via
   `SensitiveFieldMatcher(extraKeys: {...})`; tune `MaskingStrategy(keepStart:, keepEnd:)`.
 - `RegexValueSanitizer({RegExp: replacement})` global string rewrites.
 - `MaxDepthSanitizer({maxDepth = 8})` -> '<redacted:depth>'.
 - `TruncatingSanitizer({maxString = 1000, maxList = 200, maxMapEntries = 200})`.
 - `SizeBudgetSanitizer({required maxBytes, pinnedTopLevelKeys = {'exception','timestamp','fingerprints'}})`
-  drops largest non-pinned top-level entries first; will redact pinned keys as a
-  last resort.
+  enforces a UTF-8 JSON byte budget by marking or removing top-level values,
+  trimming pinned keys last. The minimum result is the two-byte `{}`.
 - `FilterSanitizer(DataFilter)` bridges `AllowListFilter(paths, {keepEmptyParents})` /
   `DenyListFilter(paths)` / `FilterChain([...])`.
 - Path syntax: `a.b.c` exact, `a.*.c` one segment, `a.**.c` any depth, `**.token`
-  key anywhere. Filters recurse into lists of maps.
+  key anywhere. Lists retain selected sibling fields on the same element.
+  A terminal `**` matches the whole subtree. Empty or dots-only paths are ignored.
 
 ## Flutter wiring (flutter/)
 
@@ -194,15 +222,20 @@ BugReportBindings.runAppWithReporting({
 });
 ```
 
-Wires FlutterError.onError, PlatformDispatcher.onError, runZonedGuarded, isolate
-listener; reports uncaught errors via `captureSafely(handled: false)`. Apps may
-instead hand-roll this wiring and call `BugReportClient.instance.initialize` +
-`flush()` after runApp (both styles are used in production).
+On fresh startup, the helper initializes Flutter and runs the app in one
+guarded zone. When a binding already exists, call the helper from the zone that
+initialized it. The app stays in that zone and relies on its handling of uncaught
+async errors. Framework and dispatcher handlers still run when enabled. The
+isolate listener covers the current native isolate and is skipped on web.
+Uncaught errors captured by the bindings use `handled: false`.
 
 `ErrorBoundary({required child, fallbackBuilder, onException, onRetry, showDetails})`
 with `ErrorBoundary.of(context)` state helpers: `guardFuture`, `guardCallback`,
-`guardAsyncCallback`, `guardStream`, `show(BaseException)`. Boundary reports with
-`manual: true`. Default fallback offers Retry + Report buttons.
+`guardAsyncCallback`, `guardStream`, `show(BaseException)`. Guard failures
+capture automatically and exclude manual-only providers. The guarded stream
+forwards each normalized error with its source stack in order. **Report**
+captures the displayed error with `manual: true` under the usual policy,
+including dedupe. **Retry** clears the fallback and calls `onRetry`.
 
 ## HttpStatusCodeInfo (helpers.dart)
 
@@ -215,8 +248,10 @@ isConflictError/isNotFoundError/isRetryableError`, `statusCodeRetryDelay`,
 
 ## Outbox (core/outbox.dart)
 
-Files `<id>.json` under `Documents/bug_report_outbox` (path_provider). Enqueued
-ONLY when delivery fails or rate limit trips. `flush()` sends pending in filename
-order and deletes on success. Corrupt files are deleted on read. Platforms without
-path_provider documents dirs (plain unit tests) make outbox writes throw; the
-client's `captureSafely` swallows that.
+The outbox uses files under the app’s documents directory on native platforms
+and the origin’s `localStorage` on web. Rate-limited events and failed sends
+are queued. `flush()` replays the saved JSON through the current reporters.
+A successful send removes the original record even if a filter removed or
+changed the serialized event ID. Failed deliveries remain queued.
+`Outbox.pending()` exposes the storage key as `event.id` for use with `ack`.
+Read `event.toMap()` for the payload delivered to a reporter.

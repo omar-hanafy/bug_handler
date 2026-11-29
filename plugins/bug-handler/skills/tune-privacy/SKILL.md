@@ -9,9 +9,9 @@ description: >-
 
 # Tune the privacy pipeline (sanitizers and filters)
 
-Sanitizers run in ClientConfig order over `event.toMap()`; the result is the ONLY
-payload reporters and the outbox ever see. Getting order or paths wrong either
-leaks PII or destroys the diagnostic value of reports.
+The client runs configured sanitizers in order. The default list is empty.
+The outbox and built-in reporters use the resulting serialized payload. Custom
+reporters and share text or file name builders should use `event.toMap()` too.
 
 ## Canonical chain and why the order
 
@@ -21,19 +21,19 @@ sanitizers: [
   DefaultSanitizer(),                      // 2. mask secrets/PII by key + content
   const MaxDepthSanitizer(maxDepth: 8),    // 3. prune pathological nesting
   const TruncatingSanitizer(maxString: 2000, maxList: 100, maxMapEntries: 100),
-  SizeBudgetSanitizer(maxBytes: 64 * 1024) // 5. LAST: hard size cap
+  SizeBudgetSanitizer(maxBytes: 64 * 1024) // Measure the final payload.
 ]
 ```
 
 - Deny/allow filters FIRST: removal beats masking for data that must not leave
   the device at all (masked values still reveal length/presence).
-- `SizeBudgetSanitizer` LAST: it measures the final JSON. It drops the largest
-  non-pinned TOP-LEVEL entries first (pinned by default: `exception`,
-  `timestamp`, `fingerprints`) and will even redact pinned keys as a
-  last resort - budget generously (production uses 48-64 KB).
+- Put `SizeBudgetSanitizer` last so it measures the UTF-8 bytes of the final
+  JSON. It marks or removes top-level values, trimming `exception`, `timestamp`
+  and `fingerprints` last. The minimum result is the two-byte `{}`.
 - An `AllowListFilter`, when used, defines the ENTIRE payload shape: anything
   not matched is gone, including `exception` itself if you forget to allow it.
-  Always include at least `{'exception', 'timestamp', 'fingerprints', 'handled', 'id'}`.
+  Keep fields your receiver needs. In dev.7, outbox replay works even when
+  filters remove the serialized ID, timestamp or exception.
 
 ## Filter path syntax (top-level keys are the payload's, not "event.")
 
@@ -44,7 +44,9 @@ Payload top-level keys: `id`, `timestamp`, `handled`, `exception`, `context`,
 
 - `a.b.c` exact; `a.*.c` exactly one segment; `a.**.c` any depth (including
   zero); `**.token` any key named token anywhere. Filters recurse into lists of
-  maps. There is no negation and no regex in paths.
+  maps. When an allow-list selects multiple fields on a list element, those
+  fields stay together. Use a terminal `**` for the whole subtree. Empty and
+  dots-only paths are ignored.
 
 Proven deny-list for stable device identifiers (from production):
 `context.app.buildSignature`, `context.device.fingerprint`,
@@ -55,25 +57,20 @@ Proven deny-list for stable device identifiers (from production):
 
 ## DefaultSanitizer behavior you must know before debugging
 
-Masks by KEY (case-insensitive, underscore/dash/space-insensitive): auth/token/
-secret family, passwords, card/cvv/iban, email, phone, ssn/passport, device_id/
-imei/mac, geolocation/coordinates, and generic flags like `private`, `secure`,
-`encrypted`. ANY path segment being sensitive masks everything below it.
+In dev.7, sensitive key matches ignore case, whitespace, dashes and underscores
+for built-in and custom keys. For example, `accessToken` matches
+`access_token`. A matched key masks its whole value. The default field mask
+turns `abc` into `***` and `abcd` into `a**d`.
 
-Masks by CONTENT (`enableContentBasedDetection: true` default) - the three
-false-positive generators:
-1. Any string matching `[A-Za-z0-9-_.]{24,}` entirely -> masked as a token.
-   Long IDs, slugs, file names without spaces get caught.
-2. Any string whose DIGITS count to 13..19 -> masked like a card number
-   (keeps last 4). Timestamps-with-offsets, long order numbers get caught.
-3. JWT-shaped (`x.y.z` base64url) and `Bearer ...` strings -> masked.
+With `enableContentBasedDetection` enabled, JWTs, AWS access key IDs, bearer
+strings and long token-like strings can match even under ordinary keys. The
+separate card heuristic masks strings containing 13–19 digits and keeps the
+last four. Package-generated event and breadcrumb timestamps keep their ISO
+text unless you explicitly configure their keys as sensitive.
 
-"Why is this field masked?!" is almost always rule 1 or 2, or a sensitive
-ancestor key (e.g. everything under a key named `auth`). Fixes, in preference
-order: rename the key to something non-sensitive AND non-matching; restructure
-so the value is not a bare 24+ char token-shape; or
-`DefaultSanitizer(enableContentBasedDetection: false)` plus an explicit
-deny-list/regex for the real secrets you just un-protected.
+For a masked order number, check the digit count as well as its key. Disabling
+token detection still leaves card masking active. If support needs a readable
+identifier, collect a non-sensitive order alias and verify it with a fixture.
 
 Extend rather than replace: `DefaultSanitizer(matcher:
 SensitiveFieldMatcher(extraKeys: {'session_key', 'otp'}), fieldMask:
@@ -106,8 +103,8 @@ debugPrint(const JsonEncoder.withIndent('  ').convert(e.toMap()));
   changes them) or omitting it (unbounded payloads).
 - Deny-listing `context.user.email` but forgetting breadcrumb data or
   `additionalContext` carrying the same value under another key - content
-  heuristics do not catch emails (only key matching does; the key must be/contain
-  `email`). Add a RegexValueSanitizer for emails when this must be airtight.
+  heuristics can miss email addresses under other keys or embedded in prose.
+  Add a `RegexValueSanitizer` for email patterns your app collects.
 - Assuming `isSensitiveField`/`sensitiveFields` from `helpers.dart` drive the
   DefaultSanitizer - they are a separate public utility; the sanitizer has its
   own internal key set. Extending one does not extend the other.

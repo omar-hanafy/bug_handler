@@ -24,6 +24,8 @@
 // final slim = filter.apply(eventMap);
 // ```
 
+import 'package:bug_handler/src/json_object.dart';
+
 /// Base interface for map filters.
 mixin DataFilter {
   /// Returns a new filtered map. The input map is never mutated.
@@ -48,289 +50,126 @@ class FilterChain implements DataFilter {
   }
 }
 
-/// Keeps only the paths listed in [allowedPaths]. Everything else is dropped.
+/// Keeps only data selected by the specified dotted key paths.
 ///
-/// Paths may use `*` (single segment) and `**` (multi-segment) wildcards.
+/// `*` matches one map key and `**` matches zero or more. Paths continue
+/// through list elements without consuming a segment. Selecting a key keeps
+/// its subtree. Empty maps and lists are pruned throughout the result unless
+/// [keepEmptyParents] is enabled. A path with no segments selects nothing.
 class AllowListFilter implements DataFilter {
   /// Creates an allow list filter retaining only the given [allowedPaths].
   AllowListFilter(
     Set<String> allowedPaths, {
     this.keepEmptyParents = false,
-  }) : _paths = allowedPaths.map(_KeyPath.parse).toSet();
+  }) : _paths = _parsePaths(allowedPaths);
 
-  /// If true, parents are kept even if all children are filtered out.
+  /// Retains maps and lists matching a path prefix even if they become empty.
+  /// A branch visited only to search for a `**` match is omitted if empty.
   final bool keepEmptyParents;
 
-  final Set<_KeyPath> _paths;
+  final Set<_Path?> _paths;
 
   @override
-  Map<String, Object?> apply(Map<String, Object?> input) {
-    final result = <String, Object?>{};
-    for (final kp in _paths) {
-      _merge(result, _extractByPath(input, kp.segments));
-    }
-    if (!keepEmptyParents) _pruneEmpty(result);
-    return result;
-  }
+  Map<String, Object?> apply(Map<String, Object?> input) => _filter(
+        input,
+        _paths,
+        keepMatches: true,
+        keepEmptyParents: keepEmptyParents,
+      );
 }
 
-/// Removes any keys that match the provided [deniedPaths].
+/// Removes data selected by the specified dotted key paths.
 ///
-/// Paths may use `*` (single segment) and `**` (multi-segment) wildcards.
+/// Paths follow the same wildcard and list traversal rules as [AllowListFilter].
+/// Empty maps and lists are pruned throughout the result.
 class DenyListFilter implements DataFilter {
   /// Creates a deny list filter that removes values matching [deniedPaths].
-  DenyListFilter(Set<String> deniedPaths)
-      : _paths = deniedPaths.map(_KeyPath.parse).toSet();
+  DenyListFilter(Set<String> deniedPaths) : _paths = _parsePaths(deniedPaths);
 
-  final Set<_KeyPath> _paths;
+  final Set<_Path?> _paths;
 
   @override
-  Map<String, Object?> apply(Map<String, Object?> input) {
-    final working = _cloneDeep(input)! as Map<String, Object?>;
-    for (final kp in _paths) {
-      _removeByPath(working, kp.segments);
+  Map<String, Object?> apply(Map<String, Object?> input) =>
+      _filter(input, _paths, keepMatches: false);
+}
+
+// A path suffix. A null suffix means the entire value at this point matched.
+final class _Path {
+  _Path(this.segment, this.next);
+
+  final String segment;
+  final _Path? next;
+}
+
+Set<_Path?> _parsePaths(Set<String> patterns) {
+  final paths = <_Path?>{};
+  for (final pattern in patterns) {
+    _Path? path;
+    for (final segment in pattern.split('.').reversed) {
+      if (segment.isNotEmpty) path = _Path(segment, path);
     }
-    _pruneEmpty(working);
-    return working;
+    if (path != null) _addSuffix(paths, path);
+  }
+  return paths;
+}
+
+void _addSuffix(Set<_Path?> paths, _Path? path) {
+  // A recursive wildcard may consume zero keys, so its suffix also applies.
+  while (paths.add(path) && path != null && path.segment == '**') {
+    path = path.next;
   }
 }
 
-// ---------- Implementation details below ----------
-
-/// Represents a dotted path with `*` and `**` wildcards.
-final class _KeyPath {
-  _KeyPath(this.segments);
-
-  factory _KeyPath.parse(String path) {
-    final segments = path.split('.').where((s) => s.isNotEmpty).toList();
-    return _KeyPath(segments);
-  }
-
-  final List<String> segments;
-}
-
-/// Recursively extract a subtree that matches [segments] from [source].
-Map<String, Object?> _extractByPath(
-  Map<String, Object?> source,
-  List<String> segments,
-) {
-  if (segments.isEmpty) return _cloneMap(source);
-
-  final head = segments.first;
-  final tail = segments.sublist(1);
-
-  // Double star: match any depth (including zero).
-  if (head == '**') {
-    // Option 1: consume zero segments – try matching the tail here.
-    final here = _extractByPath(source, tail);
-
-    // Option 2: consume one segment and continue with '**'.
-    final deeper = <String, Object?>{};
-    source.forEach((k, v) {
-      if (v is Map<String, Object?>) {
-        final sub = _extractByPath(v, segments); // still '**'
-        if (sub.isNotEmpty) deeper[k] = sub;
-      } else if (v is List) {
-        final list = _extractFromList(v, segments);
-        if (list.isNotEmpty) deeper[k] = list;
-      }
-    });
-
-    return _merge({}, here)..addAll(deeper);
-  }
-
-  // Single star: match any single segment at this depth.
-  if (head == '*') {
-    final out = <String, Object?>{};
-    source.forEach((k, v) {
-      if (v is Map<String, Object?>) {
-        final sub = _extractByPath(v, tail);
-        if (sub.isNotEmpty) out[k] = sub;
-      } else if (v is List) {
-        final list = _extractFromList(v, tail);
-        if (list.isNotEmpty) out[k] = list;
-      } else if (tail.isEmpty) {
-        // leaf wildcard
-        out[k] = v;
-      }
-    });
-    return out;
-  }
-
-  // Exact match on this segment.
-  if (!source.containsKey(head)) return {};
-  final value = source[head];
-
-  if (value is Map<String, Object?>) {
-    if (tail.isEmpty) return {head: _cloneMap(value)};
-    final sub = _extractByPath(value, tail);
-    return sub.isEmpty ? {} : {head: sub};
-  } else if (value is List) {
-    if (tail.isEmpty) return {head: _cloneList(value)};
-    final list = _extractFromList(value, tail);
-    return list.isNotEmpty ? {head: list} : {};
-  } else {
-    // Leaf value.
-    return tail.isEmpty ? {head: value} : {};
-  }
-}
-
-List<Object?> _extractFromList(List<Object?> src, List<String> segments) {
-  final out = <Object?>[];
-  for (final item in src) {
-    if (item is Map<String, Object?>) {
-      final sub = _extractByPath(item, segments);
-      if (sub.isNotEmpty) out.add(sub);
-    } else if (item is List) {
-      final sub = _extractFromList(item, segments);
-      if (sub.isNotEmpty) out.add(sub);
-    } else if (segments.isEmpty) {
-      out.add(item);
+(Set<_Path?>, bool) _matchKey(Set<_Path?> paths, String key) {
+  final next = <_Path?>{};
+  var matchedPrefix = false;
+  for (final path in paths.nonNulls) {
+    if (path.segment == '**') {
+      _addSuffix(next, path);
+    } else if (path.segment == '*' || path.segment == key) {
+      matchedPrefix = true;
+      _addSuffix(next, path.next);
     }
   }
-  return out;
+  return (next, matchedPrefix);
 }
 
-void _removeByPath(Map<String, Object?> source, List<String> segments) {
-  if (segments.isEmpty) return;
+enum _FilterResult { omitted }
 
-  final head = segments.first;
-  final tail = segments.sublist(1);
-
-  if (head == '**') {
-    // Remove matches at this level
-    _removeByPath(source, tail);
-    // And deeper levels
-    source.forEach((k, v) {
-      if (v is Map<String, Object?>) {
-        _removeByPath(v, segments); // still '**'
-      } else if (v is List) {
-        _removeFromList(v, segments);
+Map<String, Object?> _filter(
+  Map<String, Object?> input,
+  Set<_Path?> paths, {
+  required bool keepMatches,
+  bool keepEmptyParents = false,
+}) {
+  Object? visit(Object? value, Set<_Path?> remaining,
+      {required bool matchedPrefix}) {
+    final matched = remaining.contains(null);
+    if (keepMatches ? remaining.isEmpty : matched) return _FilterResult.omitted;
+    final keepEmpty = keepEmptyParents && (matched || matchedPrefix);
+    final fields = jsonObject(value);
+    if (fields != null) {
+      final out = <String, Object?>{};
+      for (final entry in fields.entries) {
+        final (next, prefix) = matched || remaining.isEmpty
+            ? (remaining, true)
+            : _matchKey(remaining, entry.key);
+        final child = visit(entry.value, next, matchedPrefix: prefix);
+        if (!identical(child, _FilterResult.omitted)) out[entry.key] = child;
       }
-    });
-    return;
-  }
-
-  if (head == '*') {
-    final keys = List<String>.from(source.keys);
-    for (final k in keys) {
-      final v = source[k];
-      if (v is Map<String, Object?>) {
-        if (tail.isEmpty) {
-          source.remove(k);
-        } else {
-          _removeByPath(v, tail);
-        }
-      } else if (v is List) {
-        if (tail.isEmpty) {
-          source.remove(k);
-        } else {
-          _removeFromList(v, tail);
-        }
-      } else if (tail.isEmpty) {
-        source.remove(k);
+      return out.isEmpty && !keepEmpty ? _FilterResult.omitted : out;
+    }
+    if (value is List<Object?>) {
+      final out = <Object?>[];
+      for (final item in value) {
+        final child = visit(item, remaining, matchedPrefix: matchedPrefix);
+        if (!identical(child, _FilterResult.omitted)) out.add(child);
       }
+      return out.isEmpty && !keepEmpty ? _FilterResult.omitted : out;
     }
-    return;
+    return matched || !keepMatches ? value : _FilterResult.omitted;
   }
 
-  if (!source.containsKey(head)) return;
-  final value = source[head];
-
-  if (tail.isEmpty) {
-    source.remove(head);
-    return;
-  }
-
-  if (value is Map<String, Object?>) {
-    _removeByPath(value, tail);
-  } else if (value is List) {
-    _removeFromList(value, tail);
-  }
-}
-
-void _removeFromList(List<Object?> src, List<String> segments) {
-  for (var i = 0; i < src.length; i++) {
-    final item = src[i];
-    if (item is Map<String, Object?>) {
-      _removeByPath(item, segments);
-    } else if (item is List) {
-      _removeFromList(item, segments);
-    } else if (segments.isEmpty) {
-      // remove leaf
-      src.removeAt(i);
-      i--;
-    }
-  }
-}
-
-void _pruneEmpty(Map<String, Object?> m) {
-  final keys = List<String>.from(m.keys);
-  for (final k in keys) {
-    final v = m[k];
-    if (v is Map<String, Object?>) {
-      _pruneEmpty(v);
-      if (v.isEmpty) m.remove(k);
-    } else if (v is List) {
-      _pruneEmptyList(v);
-      if (v.isEmpty) m.remove(k);
-    }
-  }
-}
-
-void _pruneEmptyList(List<Object?> l) {
-  for (var i = 0; i < l.length; i++) {
-    final v = l[i];
-    if (v is Map<String, Object?>) {
-      _pruneEmpty(v);
-      if (v.isEmpty) {
-        l.removeAt(i);
-        i--;
-      }
-    } else if (v is List) {
-      _pruneEmptyList(v);
-      if (v.isEmpty) {
-        l.removeAt(i);
-        i--;
-      }
-    }
-  }
-}
-
-/// Merge [src] into [dst] deeply without overwriting existing branches.
-Map<String, Object?> _merge(
-    Map<String, Object?> dst, Map<String, Object?> src) {
-  src.forEach((k, v) {
-    if (v is Map<String, Object?>) {
-      final existing = dst[k];
-      if (existing is Map<String, Object?>) {
-        dst[k] = _merge(existing, v);
-      } else {
-        dst[k] = _cloneMap(v);
-      }
-    } else if (v is List) {
-      dst[k] = _cloneList(v);
-    } else {
-      dst[k] = v;
-    }
-  });
-  return dst;
-}
-
-Object? _cloneDeep(Object? value) {
-  if (value is Map<String, Object?>) return _cloneMap(value);
-  if (value is List) return _cloneList(value);
-  return value;
-}
-
-Map<String, Object?> _cloneMap(Map<String, Object?> m) {
-  final out = <String, Object?>{};
-  m.forEach((k, v) {
-    out[k] = _cloneDeep(v);
-  });
-  return out;
-}
-
-List<Object?> _cloneList(List<Object?> l) {
-  return l.map(_cloneDeep).toList(growable: true);
+  final result = visit(input, paths, matchedPrefix: true);
+  return result is Map<String, Object?> ? result : <String, Object?>{};
 }

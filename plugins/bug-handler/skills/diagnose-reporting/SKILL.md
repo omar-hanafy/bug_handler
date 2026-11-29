@@ -18,14 +18,15 @@ code first. Ground truth for every gate:
 
 1. Initialization. Was `BugReportClient.instance.initialize` (or
    `runAppWithReporting`) awaited before the failing capture? `capture` throws
-   `StateError` when uninitialized, but `captureSafely`/`guard` become silent
-   no-ops. Check `BugReportClient.instance.isInitialized` at the capture site.
+   `StateError` when uninitialized. `captureSafely` skips capture. A guard
+   still runs the action and returns its result. Check
+   `BugReportClient.instance.isInitialized` at the capture site.
    Also: a SECOND initialize call is silently ignored; there is no reset.
 2. Is the code path even capturing? Bare try/catch, Riverpod `AsyncValue.guard`,
    or app-local exception types caught before any guard means nothing reaches
    the client. Search the failing flow for `guard(`/`captureSafely(`/`capture(`.
-3. Policy gates, in pipeline order - first failure wins, none of these enqueue
-   to the outbox:
+3. Check the policy gates in order. The first failure determines whether the
+   event is dropped or queued.
    - environment: `Policy.environments` non-empty and current env not in it;
    - severity: event severity index > `minSeverity` index (critical 0, error 1,
      warning 2, info 3 - `minSeverity: error` DROPS warnings and info; both
@@ -38,14 +39,12 @@ code first. Ground truth for every gate:
      errors of one type collapse to the first per window;
    - rate limit (default 10/min): overflow goes to the OUTBOX, not to the
      backend, until `flush()`.
-4. Delivery. Add `ConsoleReporter()` temporarily as the first reporter: if the
-   console block prints, gates passed and the problem is the real reporter or
-   its backend. A reporter returning true "successfully skipped" also counts as
-   delivered for the whole composite - check custom reporters' skip logic.
-5. Outbox. List `Documents/bug_report_outbox` (device/simulator). Files there =
-   delivery failed or rate-limited. Nothing drains it automatically: the app
-   must call `BugReportClient.instance.flush()` (app resume / connectivity
-   regained / after bootstrap).
+4. Delivery. Inspect the existing reporter’s return value. An enabled
+   `ConsoleReporter`, an intentional skip returning `true`, or a completed
+   share handoff can acknowledge an event even when a remote reporter fails.
+5. Outbox. Inspect `Outbox().pending()` on the device or in the same browser
+   origin that queued the report. Check when the app calls
+   `BugReportClient.instance.flush()` and which reporter acknowledges the retry.
 
 ## Reports that should NOT have arrived
 
@@ -53,19 +52,20 @@ code first. Ground truth for every gate:
   the flag. Suppress via severity (`minSeverity: error` while the type is
   warning/info) or a skip (return true) in the custom Reporter.
 - `additionalContext` keys overwrite provider context keys of the same name.
-- `manual: true` captures include `manualReportOnly` providers (UI, opted-in
-  user data) - expected for ErrorBoundary "Report" button flows.
+- The boundary’s explicit **Report** action collects manual-only providers
+  under normal policy. Its guard methods capture automatically. A prior guard
+  capture can suppress the subsequent tap within the dedupe window.
 
 ## Duplicates
 
-- Two bootstrap wirings (BugReportBindings AND manual FlutterError/
-  PlatformDispatcher/zone handlers) double-report every uncaught error - search
-  for both styles.
+- Trace which framework, dispatcher and zone handlers forward the same error.
+  A caller-owned zone alongside a preinitialized binding is supported. Look
+  for two deliveries of one error to the same reporter.
 - A reporter that both delivers AND lets Sentry/Crashlytics auto-capture the
   same crash (e.g. Sentry OnErrorIntegration left enabled) duplicates at the
   backend - see Pattern A in `../../references/production-patterns.md`.
-- Outbox replay after transient failures re-sends previously-failed events on
-  flush; backend-side dedupe by `event.id`/fingerprints handles it.
+- Outbox replay can retry a previously seen event. If the receiver deduplicates
+  by ID, ensure your filters retain the ID it expects in the serialized payload.
 
 ## Quick probes
 
@@ -83,8 +83,8 @@ debugPrint('report() returned $ok'); // false = gated/failed; see order above
 Vary one dimension at a time: severity (`severity: Severity.critical`),
 type (fresh exception class defeats dedupe), environment. Remove probes after.
 
-In plain `flutter test` there is no path_provider: outbox writes throw
-internally and are swallowed - do not chase "outbox not written" in unit tests.
+Use a temporary documents directory via a path-provider stub for native queue
+tests. For browser persistence, exercise a page reload on the same origin.
 
 ## Report findings before fixing
 

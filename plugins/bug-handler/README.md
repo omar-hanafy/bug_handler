@@ -40,6 +40,7 @@ Claude Code, or run `/reload-plugins`).
 | `tune-privacy` | Sanitizer chains, allow/deny filter paths, masking heuristics, payload budgets |
 | `diagnose-reporting` | Missing/duplicated/unexpected reports, outbox buildup, policy-gate elimination |
 | `migrate-legacy-api` | Migrating 0.0.1-dev.x (`BugReporter`/`ErrorHandler`) projects to 1.0.0-dev.x |
+| `migrate-dev6-to-dev7` | Porting browser reporter files, plugin fakes and sharing tests, and checking Equatable 3 comparisons |
 | `audit-error-handling` | Reviewing an app's code against the package's error-handling contract |
 
 Invocation: skills trigger automatically when the task matches. Explicitly:
@@ -58,7 +59,7 @@ Example prompts:
 plugins/bug-handler/
   .claude-plugin/plugin.json   Claude Code manifest
   .codex-plugin/plugin.json    Codex manifest
-  skills/<name>/SKILL.md       7 shared skills (agentskills.io format)
+  skills/<name>/SKILL.md       shared skills (agentskills.io format)
   references/*.md              verified API/behavior references the skills load on demand
   fixtures/migration/          before/after example for the legacy migration
   evals/scenarios.md           behavioral test scenarios for the skills
@@ -70,9 +71,9 @@ manifest/frontmatter/path integrity - run it after any plugin edit.
 
 ## Compatibility
 
-- Skills target bug_handler **>= 1.0.0-dev.5** (the `captureSafely` never-throw
-  era) and know the differences back to 1.0.0-dev.1 and the legacy 0.0.1-dev.x
-  line.
+- The references describe **1.0.0-dev.7**. Check the installed version when
+  diagnosing an older app. Migration skills cover dev.6 and the legacy
+  0.0.1-dev.x API.
 - No hooks, MCP servers, or executables are included: the plugin is
   instructions + reference markdown + illustrative fixtures only.
 

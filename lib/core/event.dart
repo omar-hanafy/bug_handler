@@ -1,7 +1,9 @@
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:bug_handler/core/config.dart';
 import 'package:bug_handler/exceptions/base_exception.dart';
+import 'package:bug_handler/src/error_description.dart';
 
 /// A compact, typed breadcrumb.
 /// Keep payload small; for large blobs prefer attachments or context providers.
@@ -15,9 +17,9 @@ class Breadcrumb {
 
   /// Rehydrates a breadcrumb from its serialized map form.
   factory Breadcrumb.fromMap(Map<String, dynamic> map) => Breadcrumb(
-        timestamp: DateTime.parse(map['ts'] as String),
-        message: map['message'] as String,
-        data: (map['data'] as Map?)?.cast<String, dynamic>() ?? const {},
+        timestamp: _timestamp(map['ts']),
+        message: _value<String>(map['message']) ?? '',
+        data: _map(map['data']),
       );
 
   /// Moment in time when the breadcrumb was recorded.
@@ -47,8 +49,8 @@ class Attachment {
 
   /// Rehydrates an attachment from a serialized map.
   factory Attachment.fromMap(Map<String, dynamic> map) => Attachment(
-        name: map['name'] as String,
-        contentType: map['contentType'] as String,
+        name: _value<String>(map['name']) ?? '',
+        contentType: _value<String>(map['contentType']) ?? '',
       );
 
   /// Human-readable attachment name.
@@ -86,35 +88,31 @@ class ReportEvent {
   factory ReportEvent.fromJson(String json) =>
       ReportEvent.fromMap(jsonDecode(json) as Map<String, dynamic>);
 
-  /// Rehydrates a [ReportEvent] from its map representation.
+  /// Rehydrates an event, including a payload trimmed or rewritten by filters.
+  ///
+  /// [toMap] retains the supplied payload. Typed fields use the values that
+  /// still match their types. An unavailable ID becomes an empty string and
+  /// an unavailable timestamp becomes the Unix epoch in UTC.
   factory ReportEvent.fromMap(Map<String, dynamic> map) {
-    final ex = map['exception'] as Map<String, dynamic>?;
-
-    final exception = ex != null
-        ? SerializedException.fromMap(ex)
-        : SerializedException(
-            userMessage: 'Unknown error',
-            devMessage: 'Unknown error',
-          );
-
+    final exception = map['exception'];
     return ReportEvent(
-      id: map['id'] as String,
-      exception: exception,
-      context: (map['context'] as Map?)?.cast<String, dynamic>() ?? const {},
-      timestamp: DateTime.parse(map['timestamp'] as String),
-      fingerprints: (map['fingerprints'] as List?)?.cast<String>() ?? const [],
-      breadcrumbs: (map['breadcrumbs'] as List?)
-              ?.cast<Map<dynamic, dynamic>>()
-              .map((m) => Breadcrumb.fromMap(m.cast<String, dynamic>()))
+      id: _value<String>(map['id']) ?? '',
+      exception: exception is Map<Object?, Object?>
+          ? SerializedException.fromMap(exception.cast<String, dynamic>())
+          : SerializedException(
+              userMessage: 'Unknown error',
+              devMessage: 'Unknown error',
+              stack: StackTrace.empty,
+            ),
+      context: _map(map['context']),
+      timestamp: _timestamp(map['timestamp']),
+      fingerprints: _value<List<Object?>>(map['fingerprints'])
+              ?.whereType<String>()
               .toList() ??
           const [],
-      attachments: (map['attachments'] as List?)
-              ?.cast<Map<dynamic, dynamic>>()
-              .map((m) => Attachment.fromMap(m.cast<String, dynamic>()))
-              .toList() ??
-          const [],
-      handled: (map['handled'] as bool?) ?? true,
-      // Preserve the given map as the payload (already sanitized when read from outbox).
+      breadcrumbs: _objects(map['breadcrumbs'], Breadcrumb.fromMap),
+      attachments: _objects(map['attachments'], Attachment.fromMap),
+      handled: _value<bool>(map['handled']) ?? true,
       payload: Map<String, dynamic>.from(map),
     );
   }
@@ -146,11 +144,20 @@ class ReportEvent {
   /// An optional pre-sanitized payload (serialized form).
   final Map<String, dynamic>? _payload;
 
-  /// Generates a monotonically increasing string ID.
+  static int _lastMicros = 0;
+  static final _random = Random();
+
+  /// Generates IDs in increasing time order within the current isolate.
+  ///
+  /// A random suffix distinguishes simultaneous captures in separate isolates
+  /// or browser tabs that share the same queue.
   static String generateId() {
-    final now = DateTime.now().toUtc();
-    final micros = now.microsecondsSinceEpoch;
-    return 'r_${micros.toRadixString(36)}';
+    _lastMicros = max(DateTime.now().microsecondsSinceEpoch, _lastMicros + 1);
+    // Letters avoid adding digits that could trigger a card-number filter.
+    final suffix = String.fromCharCodes(
+      Iterable.generate(10, (_) => 0x61 + _random.nextInt(26)),
+    );
+    return 'r_${_lastMicros.toRadixString(36)}_$suffix';
   }
 
   /// Returns the serialized map (prefer sanitized payload when present).
@@ -166,7 +173,7 @@ class ReportEvent {
           'devMessage': exception.devMessage,
           'severity': exception.severity.name,
           'metadata': exception.metadata,
-          if (exception.cause != null) 'cause': exception.cause.toString(),
+          if (exception.cause case final cause?) 'cause': describeError(cause),
           if (exception.stack != null) 'stack': exception.stack.toString(),
         },
         'context': context,
@@ -234,16 +241,16 @@ class SerializedException extends BaseException {
 
   /// Rehydrates a serialized exception from a JSON map.
   factory SerializedException.fromMap(Map<String, dynamic> map) {
-    final causeStr = map['cause'] as String?;
-    final stackStr = map['stack'] as String?;
-    final sevName = map['severity'] as String? ?? 'error';
+    final stackStr = _value<String>(map['stack']);
+    final sevName = _value<String>(map['severity']);
 
     return SerializedException(
-      userMessage: (map['userMessage'] as String?) ?? 'An error occurred',
-      devMessage: (map['devMessage'] as String?) ?? 'Unknown error',
-      cause: causeStr,
-      stack: stackStr != null ? StackTrace.fromString(stackStr) : null,
-      metadata: (map['metadata'] as Map?)?.cast<String, dynamic>() ?? const {},
+      userMessage: _value<String>(map['userMessage']) ?? 'An error occurred',
+      devMessage: _value<String>(map['devMessage']) ?? 'Unknown error',
+      cause: _value<String>(map['cause']),
+      stack:
+          stackStr == null ? StackTrace.empty : StackTrace.fromString(stackStr),
+      metadata: _map(map['metadata']),
       severity: Severity.values.firstWhere(
         (s) => s.name == sevName,
         orElse: () => Severity.error,
@@ -251,3 +258,24 @@ class SerializedException extends BaseException {
     );
   }
 }
+
+T? _value<T>(Object? value) => value is T ? value : null;
+
+Map<String, dynamic> _map(Object? value) =>
+    value is Map<Object?, Object?> ? value.cast<String, dynamic>() : const {};
+
+final _epoch = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+
+DateTime _timestamp(Object? value) =>
+    value is String ? DateTime.tryParse(value) ?? _epoch : _epoch;
+
+List<T> _objects<T>(
+  Object? value,
+  T Function(Map<String, dynamic>) decode,
+) =>
+    [
+      if (value is List<Object?>)
+        for (final item in value)
+          if (item is Map<Object?, Object?>)
+            decode(item.cast<String, dynamic>()),
+    ];

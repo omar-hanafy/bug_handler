@@ -41,8 +41,10 @@ it here.
   `plugins/bug-handler/.codex-plugin/plugin.json`, and the version fields in
   `.claude-plugin/marketplace.json`. `dart tool/validate_plugin.dart` fails on
   drift.
-- Current convention: prereleases `1.0.0-dev.N`, release commit message is the
-  bare version (e.g. `1.0.0-dev.6`), tag `v<version>`, then `dart pub publish`.
+- Merge prereleases (`1.0.0-dev.N`) through a checked PR to `main`. Use the
+  bare version for the release commit. Tag the verified merge
+  `bug_handler-v<version>` to publish through the trusted GitHub workflow.
+  Verify the tag, workflow run and exact version on pub.dev.
 - Update `CHANGELOG.md` for every published version.
 
 ## Agent plugin (plugins/bug-handler/)

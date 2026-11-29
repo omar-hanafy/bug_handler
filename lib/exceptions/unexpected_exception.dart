@@ -1,4 +1,5 @@
 import 'package:bug_handler/exceptions/base_exception.dart';
+import 'package:bug_handler/src/error_description.dart';
 import 'package:meta/meta.dart';
 
 /// Generic fallback for uncaught/unknown errors.
@@ -19,7 +20,7 @@ class UnexpectedException extends BaseException {
           devMessage: devMessage ?? 'Unexpected error.',
           metadata: {
             'errorType': cause?.runtimeType.toString(),
-            'originalError': cause?.toString(),
+            'originalError': cause == null ? null : describeError(cause),
             ...metadata,
           },
         );

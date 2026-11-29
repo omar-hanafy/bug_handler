@@ -59,6 +59,7 @@ extension, Chat mode, or mobile - do not expect the skills there.
 | `tune-privacy` | Sanitizer/filter configuration, masking surprises, PII compliance, payload budgets | "Order IDs arrive masked as ****1234 - fix that" |
 | `diagnose-reporting` | Missing/duplicate/unexpected reports, outbox buildup, silent drops | "Errors stopped arriving in Sentry since last release" |
 | `migrate-legacy-api` | Projects on 0.0.1-dev.x or containing `BugReporter`/`ErrorHandler`/`wrapper` | "Migrate this app off the old BugReporter API" |
+| `migrate-dev6-to-dev7` | Upgrading dev.6 reporter attachments, browser provider injections, sharing tests or exception equality | "How do we run our file-based reporter in a browser?" |
 | `audit-error-handling` | Reviews: PR review, "are we using bug_handler correctly", pre-release audits | "Review this PR's error handling" |
 
 Explicit invocation: Claude Code `/bug-handler:<skill-name>`; Codex
@@ -83,10 +84,8 @@ agent's normal permission model.
 
 ## Compatibility
 
-- Package: skills target bug_handler **>= 1.0.0-dev.5** and understand the
-  older 1.0.0-dev.1..4 releases (notably: `captureSafely` and the never-throw
-  guard path exist only since dev.5) plus the legacy 0.0.1-dev.x line for
-  migration purposes.
+- The references describe bug_handler **1.0.0-dev.7**. Migration skills cover
+  dev.6 browser integrations and exception comparisons, and the legacy 0.0.1-dev.x API.
 - Clients: Claude Code >= 2.1.196 recommended (marketplace validation
   improvements); Codex CLI >= 0.131.0 (`codex plugin` commands; the plugin
   system itself needs >= 0.110.0).
@@ -126,6 +125,11 @@ claude plugin validate . --strict    # marketplace (when Claude Code installed)
 claude plugin validate plugins/bug-handler --strict
 claude --plugin-dir plugins/bug-handler   # live local smoke test
 ```
+
+For runtime examples in these skills, CI runs the VM package suite and
+exercises attachments, provider readers, the outbox and sharing in a
+WebAssembly browser build. It also drives the reporting example in a browser
+and builds the Android example APK.
 
 Rules (also in AGENTS.md): the version in `pubspec.yaml`, both `plugin.json`
 manifests, and the Claude marketplace entries must match; package API changes

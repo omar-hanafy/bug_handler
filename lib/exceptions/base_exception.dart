@@ -1,6 +1,7 @@
 import 'dart:collection';
 
 import 'package:bug_handler/core/config.dart' show Severity;
+import 'package:bug_handler/src/error_description.dart';
 import 'package:equatable/equatable.dart';
 import 'package:meta/meta.dart';
 
@@ -68,8 +69,9 @@ abstract class BaseException extends Equatable implements Exception {
     if (metadata.isNotEmpty) {
       buf.writeln('  metadata   : $metadata');
     }
-    if (cause != null) {
-      buf.writeln('  cause      : ${cause.runtimeType}: $cause');
+    if (cause case final original?) {
+      buf.writeln(
+          '  cause      : ${original.runtimeType}: ${describeError(original)}');
     }
     if (stack != null) {
       buf.writeln('  stack      :\n$stack');

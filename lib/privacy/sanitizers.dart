@@ -8,7 +8,7 @@
 // for (final s in config.sanitizers) {
 //   data = s.sanitize(data);
 // }
-// final sanitizedEvent = event.copyWithRawMap(data);
+// final sanitizedEvent = event.withPayload(data);
 // ```
 //
 // This file provides:
@@ -18,12 +18,14 @@
 // - [RegexValueSanitizer] (pattern rewrites)
 // - [MaxDepthSanitizer] (prune deep structures)
 // - [TruncatingSanitizer] (cap string/list/map lengths)
-// - [SizeBudgetSanitizer] (approximate JSON size budget)
+// - [SizeBudgetSanitizer] (UTF-8 JSON byte limit)
 // - [FilterSanitizer] (bridges filters with sanitizers)
+import 'dart:collection';
 import 'dart:convert';
 
 import 'package:bug_handler/core/event.dart';
 import 'package:bug_handler/privacy/filters.dart';
+import 'package:bug_handler/src/json_object.dart';
 
 /// Base interface for sanitizers.
 mixin Sanitizer {
@@ -88,14 +90,13 @@ class DefaultSanitizer implements Sanitizer {
 
   @override
   Map<String, dynamic> sanitize(Map<String, dynamic> data) {
-    return _sanitizeAny(data, const [], isTopLevel: true)
-        as Map<String, dynamic>;
+    return _sanitizeMap(data, const []);
   }
 
-  Object _sanitizeAny(Object? value, List<String> path,
-      {bool isTopLevel = false}) {
-    if (value is Map<String, dynamic>) {
-      return _sanitizeMap(value, path);
+  Object _sanitizeAny(Object? value, List<String> path) {
+    final object = jsonObject(value);
+    if (object != null) {
+      return _sanitizeMap(object, path);
     }
     if (value is List) {
       return _sanitizeList(value, path);
@@ -108,7 +109,9 @@ class DefaultSanitizer implements Sanitizer {
         if (detected) return _contentMask.mask(value);
       }
       // Special handling: credit-card-like digits
-      if (_looksLikeCardNumber(value)) return _contentMask.maskCard(value);
+      if (_looksLikeCardNumber(value, path)) {
+        return _contentMask.maskCard(value);
+      }
       return value;
     }
     return value ?? '';
@@ -144,9 +147,15 @@ class DefaultSanitizer implements Sanitizer {
     return false;
   }
 
-  bool _looksLikeCardNumber(String s) {
+  bool _looksLikeCardNumber(String s, List<String> path) {
     final digits = s.replaceAll(RegExp(r'\D'), '');
-    return digits.length >= 13 && digits.length <= 19;
+    if (digits.length < 13 || digits.length > 19) return false;
+    // The event and breadcrumb encoders write ISO timestamps that can have
+    // 17 digits. Keep them parseable for outbox replay.
+    if (path case ['timestamp'] || ['breadcrumbs', 'ts']) {
+      return DateTime.tryParse(s)?.toIso8601String() != s;
+    }
+    return true;
   }
 }
 
@@ -162,8 +171,9 @@ class RegexValueSanitizer implements Sanitizer {
   @override
   Map<String, dynamic> sanitize(Map<String, dynamic> data) {
     Object walk(Object? v) {
-      if (v is Map<String, dynamic>) {
-        return v.map((k, val) => MapEntry(k, walk(val)));
+      final object = jsonObject(v);
+      if (object != null) {
+        return object.map((k, val) => MapEntry(k, walk(val)));
       } else if (v is List) {
         return v.map(walk).toList();
       } else if (v is String) {
@@ -197,8 +207,9 @@ class MaxDepthSanitizer implements Sanitizer {
   Map<String, dynamic> sanitize(Map<String, dynamic> data) {
     Object walk(Object? v, int depth) {
       if (depth >= maxDepth) return redactionMarker;
-      if (v is Map<String, dynamic>) {
-        return v.map((k, val) => MapEntry(k, walk(val, depth + 1)));
+      final object = jsonObject(v);
+      if (object != null) {
+        return object.map((k, val) => MapEntry(k, walk(val, depth + 1)));
       } else if (v is List) {
         return v.map((it) => walk(it, depth + 1)).toList();
       }
@@ -249,18 +260,20 @@ class TruncatingSanitizer implements Sanitizer {
           ];
         }
         return v.map(walk).toList();
-      } else if (v is Map<String, dynamic>) {
-        if (v.length > maxMapEntries) {
-          final keys = v.keys.take(maxMapEntries).toList(growable: false);
+      }
+      final object = jsonObject(v);
+      if (object != null) {
+        if (object.length > maxMapEntries) {
+          final keys = object.keys.take(maxMapEntries);
           final trimmed = <String, dynamic>{};
           for (final k in keys) {
-            trimmed[k] = walk(v[k]);
+            trimmed[k] = walk(object[k]);
           }
           trimmed['__truncated__'] =
-              '${v.length - maxMapEntries} more entries $overflowMarker';
+              '${object.length - maxMapEntries} more entries $overflowMarker';
           return trimmed;
         }
-        return v.map((k, val) => MapEntry(k, walk(val)));
+        return object.map((k, val) => MapEntry(k, walk(val)));
       }
       return v ?? '';
     }
@@ -269,10 +282,12 @@ class TruncatingSanitizer implements Sanitizer {
   }
 }
 
-/// Ensures the serialized JSON stays under [maxBytes]. If the payload exceeds
-/// the budget, the sanitizer drops entries heuristically (starting with the
-/// largest string/list/map values) until the size fits. You may pin keys that
-/// must be retained via [pinnedTopLevelKeys].
+/// Limits the size of the UTF-8 encoded JSON object to [maxBytes].
+///
+/// The largest optional values are replaced with [overflowMarker] first. If
+/// the markers do not fit, optional entries are removed. [pinnedTopLevelKeys]
+/// undergo the same trimming only after all optional entries are gone.
+/// A one-byte budget returns an empty map, the smallest JSON object (two bytes).
 class SizeBudgetSanitizer implements Sanitizer {
   /// Creates a size budget sanitizer that trims payloads to [maxBytes].
   SizeBudgetSanitizer({
@@ -281,67 +296,65 @@ class SizeBudgetSanitizer implements Sanitizer {
     this.overflowMarker = '<redacted:size>',
   }) : assert(maxBytes > 0, 'maxBytes must be greater than zero');
 
-  /// Maximum payload size in bytes.
+  /// Maximum payload size in UTF-8 bytes, including keys and JSON punctuation.
   final int maxBytes;
 
-  /// Keys that should be retained even when trimming for size.
+  /// Top-level keys to retain as long as the budget allows.
   final Set<String> pinnedTopLevelKeys;
 
-  /// Marker stored when entries are dropped due to size constraints.
+  /// Replacement for an oversized value when the marker fits.
   final String overflowMarker;
+
+  static final _encoder = JsonUtf8Encoder();
 
   @override
   Map<String, dynamic> sanitize(Map<String, dynamic> data) {
-    final out = Map<String, dynamic>.from(data);
+    final out = Map<String, dynamic>.of(data);
+    var bytes = _encoder.convert(out).length;
+    if (bytes <= maxBytes) return out;
 
-    int sizeOf(Map<String, dynamic> m) => utf8.encode(jsonEncode(m)).length;
-
-    if (sizeOf(out) <= maxBytes) return out;
-
-    // Build a sortable list of top-level keys by their approximate size.
-    final entries = <_SizedEntry>[];
-    out.forEach((k, v) {
-      entries.add(_SizedEntry(k, v, _approxSize(v)));
-    });
-
-    // Keep pinned keys at the end of the removal queue.
-    entries.sort((a, b) {
-      final ap = pinnedTopLevelKeys.contains(a.key) ? 1 : 0;
-      final bp = pinnedTopLevelKeys.contains(b.key) ? 1 : 0;
-      if (ap != bp) return ap - bp; // non-pinned first
-      return b.size.compareTo(a.size); // larger first
-    });
-
-    // Drop/replace largest non-pinned items first.
-    for (final e in entries) {
-      if (pinnedTopLevelKeys.contains(e.key)) continue;
-      out[e.key] = overflowMarker;
-      if (sizeOf(out) <= maxBytes) return out;
+    final markerBytes = _encoder.convert(overflowMarker).length;
+    final optional = <_SizedEntry>[];
+    final pinned = <_SizedEntry>[];
+    for (final entry in out.entries) {
+      final group = pinnedTopLevelKeys.contains(entry.key) ? pinned : optional;
+      group.add(_SizedEntry(
+        entry.key,
+        _encoder.convert(entry.key).length,
+        _encoder.convert(entry.value).length,
+      ));
     }
 
-    // If still too large, truncate pinned items by stringifying.
-    for (final e in entries.where((e) => pinnedTopLevelKeys.contains(e.key))) {
-      out[e.key] = overflowMarker;
-      if (sizeOf(out) <= maxBytes) return out;
-    }
+    for (final group in [optional, pinned]) {
+      group.sort((a, b) => b.valueBytes.compareTo(a.valueBytes));
+      for (final entry in group) {
+        if (entry.valueBytes <= markerBytes) continue;
+        out[entry.key] = overflowMarker;
+        bytes -= entry.valueBytes - markerBytes;
+        entry.valueBytes = markerBytes;
+        if (bytes <= maxBytes) return out;
+      }
 
+      group.sort((a, b) => b.entryBytes.compareTo(a.entryBytes));
+      for (final entry in group) {
+        out.remove(entry.key);
+        bytes -= entry.entryBytes;
+        if (out.isNotEmpty) bytes--; // One fewer comma between entries.
+        if (bytes <= maxBytes) return out;
+      }
+    }
     return out;
-  }
-
-  static int _approxSize(Object? v) {
-    if (v is String) return v.length;
-    if (v is List) return v.length;
-    if (v is Map) return v.length;
-    return 8; // small constant for scalars
   }
 }
 
 final class _SizedEntry {
-  _SizedEntry(this.key, this.value, this.size);
+  _SizedEntry(this.key, this.keyBytes, this.valueBytes);
 
   final String key;
-  final Object? value;
-  final int size;
+  final int keyBytes;
+  int valueBytes;
+
+  int get entryBytes => keyBytes + 1 + valueBytes; // JSON key, colon and value.
 }
 
 /// Convenience to apply a sanitizer directly to a [ReportEvent].
@@ -358,19 +371,22 @@ extension ReportEventSanitizer on Sanitizer {
 class SensitiveFieldMatcher {
   /// Creates a matcher with optional [extraKeys] to extend the defaults.
   SensitiveFieldMatcher({Set<String>? extraKeys})
-      : keys = _defaultSensitiveKeys.union(extraKeys ?? const {});
+      : keys = LinkedHashSet<String>(
+          equals: (a, b) => _normalize(a) == _normalize(b),
+          hashCode: (key) => _normalize(key).hashCode,
+        )
+          ..addAll(_defaultSensitiveKeys)
+          ..addAll(extraKeys ?? const {});
 
-  /// Case-insensitive key names that should be masked.
+  static final _separators = RegExp(r'[-_\s]');
+  static String _normalize(String key) =>
+      key.toLowerCase().replaceAll(_separators, '');
+
+  /// Key names to mask, ignoring case, dashes, underscores, and whitespace.
   final Set<String> keys;
 
   /// Returns true if the immediate key is sensitive.
-  bool matches(String key) {
-    final k = key.toLowerCase().trim();
-    if (keys.contains(k)) return true;
-    // also treat underscores/dashes variants as equal
-    final normalized = k.replaceAll(RegExp(r'[-_\s]'), '');
-    return keys.contains(normalized);
-  }
+  bool matches(String key) => keys.contains(key);
 
   /// Returns true if any path segment is sensitive.
   bool matchesAny(Iterable<String> pathSegments) {
@@ -405,15 +421,14 @@ class MaskingStrategy {
   /// Minimum number of masked characters enforced.
   final int minMasked;
 
-  /// Masks the provided [input] using the strategy configuration.
+  /// Masks [input] completely when preserving both ends would hide fewer
+  /// than [minMasked] characters.
   String mask(String input) {
-    if (input.isEmpty) return '';
     final total = input.length;
-    final visible = keepStart + keepEnd;
-    final maskedCount = (total - visible).clamp(minMasked, total);
-    if (maskedCount <= 0) return maskChar * total;
-    final start = input.substring(0, keepStart.clamp(0, total));
-    final end = input.substring(total - keepEnd.clamp(0, total));
+    final maskedCount = total - keepStart - keepEnd;
+    if (maskedCount <= 0 || maskedCount < minMasked) return maskChar * total;
+    final start = input.substring(0, keepStart);
+    final end = input.substring(total - keepEnd);
     return '$start${maskChar * maskedCount}$end';
   }
 
@@ -496,6 +511,10 @@ const Set<String> _defaultSensitiveKeys = {
 
   // Device/Location identifiers
   'device_id',
+  'identifierForVendor',
+  'systemGUID',
+  'machineId',
+  'bssid',
   'imei',
   'mac',
   'geolocation',

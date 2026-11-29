@@ -1,52 +1,52 @@
 // Demonstrates how to initialize and consume the bug_handler package inside
 // a small Flutter experience.
-import 'dart:async';
 import 'dart:math';
 
 import 'package:bug_handler/bug_handler.dart';
 import 'package:bug_handler/flutter/bindings.dart';
 import 'package:bug_handler/flutter/error_boundary.dart';
 import 'package:bug_handler/helpers.dart';
+// Match ErrorBoundary’s SDK Material theme and messenger on Flutter 3.38.
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 
-Future<void> main() async {
-  WidgetsFlutterBinding.ensureInitialized();
+Future<void> main() => runDemo();
 
-  final config = ClientConfig(
-    environment: 'development',
-    baseProviders: [
-      AppContextProvider(),
-      DeviceContextProvider(),
-      NetworkContextProvider(),
-    ],
-    additionalProviders: [
-      UserContextProvider(
-        id: 'demo-user',
-        email: 'observer@example.com',
-        role: 'qa',
-        traits: const {'featureFlag': 'new-dashboard'},
-      ),
-    ],
-    sanitizers: [
-      DefaultSanitizer(),
-    ],
-    reporters: const [
-      ConsoleReporter(prettyJson: true),
-      ShareReporter(subjectPrefix: 'Bug Handler Demo'),
-    ],
-    policy: const Policy(
-      minSeverity: Severity.warning,
-      reportHandled: true,
-      sampling: 1.0,
-    ),
-    maxBreadcrumbs: 200,
-  );
-
-  await BugReportBindings.runAppWithReporting(
-    app: () => DemoApp(api: DemoApiClient()),
-    config: config,
+/// Starts the sample with configurable reporting and profile loading.
+Future<void> runDemo({ClientConfig? config, DemoApiClient? api}) {
+  return BugReportBindings.runAppWithReporting(
+    app: () => DemoApp(api: api ?? DemoApiClient()),
+    config: config ?? _demoConfig(),
   );
 }
+
+ClientConfig _demoConfig() => ClientConfig(
+  environment: 'development',
+  baseProviders: [
+    AppContextProvider(),
+    DeviceContextProvider(),
+    NetworkContextProvider(),
+  ],
+  additionalProviders: [
+    UserContextProvider(
+      id: 'demo-user',
+      email: 'observer@example.com',
+      role: 'qa',
+      traits: const {'featureFlag': 'new-dashboard'},
+    ),
+  ],
+  sanitizers: [DefaultSanitizer()],
+  reporters: const [
+    ConsoleReporter(prettyJson: true),
+    ShareReporter(subjectPrefix: 'Bug Handler Demo'),
+  ],
+  policy: const Policy(
+    minSeverity: Severity.warning,
+    reportHandled: true,
+    sampling: 1.0,
+  ),
+  maxBreadcrumbs: 200,
+);
 
 class DemoApp extends StatelessWidget {
   const DemoApp({required this.api, super.key});
@@ -132,13 +132,15 @@ class _DemoHomePageState extends State<DemoHomePage> {
                       label: const Text('Load profile (guarded)'),
                       onPressed: _loading
                           ? null
-                          : () {
-                              unawaited(
-                                boundary.guardFuture<void>(
+                          : () async {
+                              try {
+                                await boundary.guardFuture<void>(
                                   _loadProfile,
                                   source: 'demo.fetchProfile',
-                                ),
-                              );
+                                );
+                              } on BaseException {
+                                // The boundary has reported the error and shown its fallback.
+                              }
                             },
                     ),
                     OutlinedButton.icon(
@@ -211,9 +213,7 @@ class _DemoHomePageState extends State<DemoHomePage> {
     throw UnexpectedException(
       devMessage: 'Crash button pressed',
       userMessage: 'We crashed on purpose to demonstrate the boundary.',
-      metadata: {
-        'counter': _counter,
-      },
+      metadata: {'counter': _counter},
     );
   }
 
@@ -230,43 +230,53 @@ class _DemoHomePageState extends State<DemoHomePage> {
   Future<void> _sendManualReport() async {
     final exception = UnexpectedException(
       devMessage: 'Manual diagnostics requested from FAB.',
-      userMessage: 'Manual report sent from the sample app.',
-      metadata: {
-        'counter': _counter,
-        'statusMessage': _statusMessage,
-      },
+      userMessage: 'Manual report requested from the sample app.',
+      metadata: {'counter': _counter, 'statusMessage': _statusMessage},
     );
 
-    await BugReportClient.instance.capture(
-      exception,
-      manual: true,
-      additionalContext: {
-        'screen': 'DemoHomePage',
-        'notes': 'Triggered by user action',
-      },
-    );
+    final client = BugReportClient.instance;
+    String message;
+    try {
+      final event = await client.createEvent(
+        exception,
+        manual: true,
+        additionalContext: {
+          'screen': 'DemoHomePage',
+          'notes': 'Triggered by user action',
+        },
+      );
+      final delivered = await client.report(event);
+      message = delivered
+          ? 'Manual report delivered.'
+          : 'Delivery unconfirmed.';
+    } catch (_) {
+      message = 'Could not process the manual report.';
+    }
 
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Text('Manual report dispatched'),
-        duration: Duration(seconds: 2),
-      ),
-    );
+    _showFeedback(message);
+  }
+
+  void _showFeedback(String message) {
+    ScaffoldMessenger.of(context)
+      ..removeCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(content: Text(message), duration: const Duration(seconds: 2)),
+      );
   }
 
   Future<void> _flushPendingReports() async {
-    setState(() {
-      _statusMessage = 'Flushing outbox…';
-    });
-    await BugReportClient.instance.flush();
+    setState(() => _statusMessage = 'Retrying queued reports…');
+    String message;
+    try {
+      await BugReportClient.instance.flush();
+      message = 'Finished retrying queued reports.';
+    } catch (_) {
+      message = 'Could not retry queued reports.';
+    }
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Outbox flushed (see console).')),
-    );
-    setState(() {
-      _statusMessage = 'Outbox flush requested.';
-    });
+    setState(() => _statusMessage = message);
+    _showFeedback(message);
   }
 }
 
@@ -318,7 +328,7 @@ class DemoApiClient {
   ];
 
   Future<String> fetchProfile() async {
-    await Future.delayed(const Duration(milliseconds: 600));
+    await Future<void>.delayed(const Duration(milliseconds: 600));
     final success = _rng.nextDouble() > 0.4;
     if (success) {
       return _names[_rng.nextInt(_names.length)];
@@ -327,7 +337,7 @@ class DemoApiClient {
       httpStatusInfo: HttpStatusCodeInfo(503),
       endpoint: '/profile',
       method: 'GET',
-      responseBody: {'message': 'Service temporarily unavailable'},
+      responseBody: const {'message': 'Service temporarily unavailable'},
     );
   }
 }
